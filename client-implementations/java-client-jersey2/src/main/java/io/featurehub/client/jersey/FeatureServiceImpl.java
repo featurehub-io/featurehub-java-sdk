@@ -32,6 +32,14 @@ public class FeatureServiceImpl implements FeatureService {
     return read(request(url, headers).put(Entity.entity(json, MediaType.APPLICATION_JSON_TYPE)));
   }
 
+  /**
+   * Closes the JAX-RS client, with its connections and threads.
+   */
+  @Override
+  public void close() {
+    client.close();
+  }
+
   private static EdgeResponse read(Response response) {
     try {
       final String body = response.hasEntity() ? response.readEntity(String.class) : null;

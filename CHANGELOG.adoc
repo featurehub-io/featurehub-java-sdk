@@ -69,6 +69,8 @@ Also:
 - a timeout or retry delay of more than 24 days is 24 days, rather than a negative number.
 - an invalid feature (no key, version or type) no longer stops snapshots being made.
 - a polling mode chosen again after `closeEdge()` is used. It polled once and stopped.
+- closing a Jersey `RestClient` or `SnapshotClient` closes the JAX-RS client it made, which was left open with its
+  connections. If you override `RestClient.makeClient`, a `FeatureServiceImpl` it returns now has its client closed too.
 - closing an OKHttp `SnapshotClient` no longer shuts down an `OkHttpClient` you gave it.
 - active polling polls once per interval. Once a context had been built it polled twice, for as long as it ran.
 - the Jersey 2 client's jar no longer contains its own, older copies of the feature models. Whichever jar came first on

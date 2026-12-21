@@ -14,6 +14,8 @@ import org.glassfish.jersey.message.DeflateEncoder;
 import org.glassfish.jersey.message.GZipEncoder;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Objects;
@@ -28,23 +30,27 @@ import java.util.concurrent.Future;
  * is decided by {@link SnapshotPolling}; this makes the requests.
  */
 public class SnapshotClient implements EdgeService {
+  private static final Logger log = LoggerFactory.getLogger(SnapshotClient.class);
   /** How long connecting, and reading, may take unless FEATUREHUB_POLLING_REQ_TIMEOUT says otherwise. */
   public static final int DEFAULT_TIMEOUT_MS = 30_000;
 
   @NotNull private final InternalFeatureRepository repository;
   @NotNull private final FeatureHubConfig config;
   @NotNull private final FeatureService client;
+  /** We made the client, so we close it. */
+  private final boolean ownClient;
   @NotNull private final SnapshotPolling polling;
 
   public SnapshotClient(@Nullable InternalFeatureRepository repository, @NotNull FeatureHubConfig config) {
     this(repository, config, null);
   }
 
-  /** With your own FeatureService (for tests, or a client configured with a proxy). */
+  /** With your own FeatureService (for tests, or a client configured with a proxy), which is yours to close. */
   public SnapshotClient(@Nullable InternalFeatureRepository repository, @NotNull FeatureHubConfig config,
                         @Nullable FeatureService client) {
     this.repository = repository != null ? repository : Objects.requireNonNull(config.getInternalRepository());
     this.config = config;
+    this.ownClient = client == null;
     this.client = client != null ? client : makeClient();
     this.polling = new SnapshotPolling(this.repository,
       Objects.requireNonNull(config.getFeaturesUrl(), "the config has no features URL"),
@@ -121,6 +127,14 @@ public class SnapshotClient implements EdgeService {
   @Override
   public void close() {
     polling.close();
+
+    if (ownClient) {
+      try {
+        client.close();
+      } catch (Exception e) {
+        log.trace("[featurehub-sdk] failed to close client", e);
+      }
+    }
   }
 
   @Override

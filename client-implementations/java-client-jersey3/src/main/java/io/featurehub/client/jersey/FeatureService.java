@@ -35,4 +35,11 @@ public interface FeatureService {
    * PUT this JSON to the url with these headers
    */
   @NotNull EdgeResponse put(@NotNull String url, @NotNull String json, @NotNull Map<String, String> headers);
+
+  /**
+   * Release what is used to make the requests. The Jersey clients call it, when they are closed, on a FeatureService
+   * they made; one you gave them is yours to close.
+   */
+  default void close() {
+  }
 }

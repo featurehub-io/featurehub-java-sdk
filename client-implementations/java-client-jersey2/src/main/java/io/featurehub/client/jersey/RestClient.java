@@ -29,6 +29,8 @@ public class RestClient implements EdgeService {
   static final String SDK = "Java-Jersey2";
   @NotNull private final InternalFeatureRepository repository;
   @NotNull private final FeatureService client;
+  /** We made the client, so we close it. */
+  private final boolean ownClient;
   @NotNull private final EdgeRetryService edgeRetryer;
   @NotNull private final FeatureHubConfig config;
   @NotNull private final EdgePolling polling;
@@ -54,11 +56,15 @@ public class RestClient implements EdgeService {
 
     this.repository = repository;
     this.config = config;
+    this.ownClient = client == null;
     this.client = client == null ? makeClient(config) : client;
     this.polling = new EdgePolling(repository, config, EdgePolling.configuredInterval(config, stateTimeoutInSeconds),
       SdkVersion.sdkVersionHeader(SDK));
   }
 
+  /**
+   * Makes what sends the requests. It is closed when this is, so don't return one that is used elsewhere.
+   */
   @NotNull protected FeatureService makeClient(FeatureHubConfig config) {
     Client client = ClientBuilder.newBuilder()
       .property(ClientProperties.CONNECT_TIMEOUT, edgeRetryer.getServerConnectTimeoutMs())
@@ -118,6 +124,14 @@ public class RestClient implements EdgeService {
   public void close() {
     polling.close();
     edgeRetryer.close();
+
+    if (ownClient) {
+      try {
+        client.close();
+      } catch (Exception e) {
+        log.trace("[featurehub-sdk] failed to close client", e);
+      }
+    }
 
     log.info("featurehub client closed.");
   }

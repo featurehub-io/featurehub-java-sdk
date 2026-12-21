@@ -72,4 +72,17 @@ class SnapshotClientSpec extends Specification {
       silent?.close()
       c?.close()
   }
+
+  def "close closes the JAX-RS client it made, but not a FeatureService it was given"() {
+    given:
+      def own = new SnapshotClient(repo, EdgeFeatureHubConfig.forFeaturesUrl('https://omu.co/features'))
+      def jaxrs = ((FeatureServiceImpl) own.@client).@client
+      def given = client(false)
+    when:
+      own.close()
+      given.close()
+    then:
+      jaxrs.closed
+      0 * service.close()
+  }
 }

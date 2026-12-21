@@ -1,12 +1,17 @@
 package io.featurehub.client.jersey
 
+import io.featurehub.client.ActivePollingDelegateEdgeService
 import io.featurehub.client.FeatureHubConfig
 import io.featurehub.client.InternalFeatureRepository
+import io.featurehub.client.PassivePollingDelegateEdgeService
 import io.featurehub.client.Readiness
 import io.featurehub.client.edge.EdgeRetryService
 import io.featurehub.javascript.Jackson2ObjectMapper
 import io.featurehub.sse.model.SSEResultState
 import spock.lang.Specification
+
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 import jakarta.ws.rs.ProcessingException
 
@@ -146,5 +151,66 @@ class RestClientSpec extends Specification {
       1 * retryer.close()
       0 * featureService.get(*_)
       client.stopped
+  }
+
+  def "closing a client closes the JAX-RS client it made, directly or through the polling wrapper"() {
+    given:
+      retryer.serverConnectTimeoutMs >> 5000
+      retryer.serverReadTimeoutMs >> 5000
+      def rest = new RestClient(repo, null, config, retryer, 60)
+      def jaxrs = ((FeatureServiceImpl) rest.@client).@client
+      def edge = wrapper == null ? rest : wrapper.call(rest, repo)
+    expect:
+      !jaxrs.closed
+    when: "it is closed, twice"
+      edge.close()
+      edge.close()
+    then:
+      jaxrs.closed
+    where:
+      wrapper << [null, { e, r -> new PassivePollingDelegateEdgeService(e, r) },
+                  { e, r -> new ActivePollingDelegateEdgeService(e, r) }]
+  }
+
+  def "what a subclass's makeClient returns is closed, and a FeatureService that was given is not"() {
+    given:
+      FeatureService made = Mock()
+      def subclass = new RestClient(repo, null, config, retryer, 60) {
+        @Override
+        protected FeatureService makeClient(FeatureHubConfig c) { return made }
+      }
+    when:
+      subclass.close()
+      client.close()
+    then:
+      1 * made.close() >> { throw new IllegalStateException('keep silent') }
+      0 * featureService.close()
+      noExceptionThrown()
+  }
+
+  def "closing during a request does not wait for the answer"() {
+    given: "a server that accepts connections and never answers"
+      def silent = new ServerSocket(0)
+      FeatureHubConfig local = Mock()
+      local.baseUrl() >> "http://localhost:${silent.localPort}".toString()
+      local.apiKeys() >> ['ling']
+      local.getExtraHeaders() >> [:]
+      retryer.serverConnectTimeoutMs >> 5000
+      retryer.serverReadTimeoutMs >> 5000
+      def rest = new RestClient(repo, null, local, retryer, 60)
+    when:
+      def poll = CompletableFuture.supplyAsync { rest.poll().get() }
+      def connection = silent.accept()
+      CompletableFuture.runAsync { rest.close() }.get(2, TimeUnit.SECONDS)
+    then:
+      !poll.done
+    when:
+      connection.close()
+      poll.get(10, TimeUnit.SECONDS)
+    then:
+      noExceptionThrown()
+      rest.stopped
+    cleanup:
+      silent?.close()
   }
 }
