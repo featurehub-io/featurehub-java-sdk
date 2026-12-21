@@ -1,15 +1,15 @@
 name: e2e-tests
 
-# end to end tests: runs the Jersey 3 example todo server (Dockerfile, examples/todo-java-jersey3) against a FeatureHub
-# party server and drives it with the todo-server tests (featurehub-sdk-docs specs/todo-server-tests.yaml), once
-# streaming (with the Jersey client) and once polling (with the OKHttp client): the JavaScript SDK's cucumber tests, and
-# this repository's own (examples/todo-server-tests), which also check this SDK's client and its feature updater
-# (TestClient). This repository's tests run a third time reading their features from the todo server's GET /features
-# (FEATUREHUB_SNAPSHOT_URL).
+# end to end tests: runs the example todo servers (Dockerfile, examples/todo-java-jersey2 and todo-java-jersey3) against
+# a FeatureHub party server and drives them with the todo-server tests (featurehub-sdk-docs
+# specs/todo-server-tests.yaml). Each of this SDK's clients (Jersey 2, Jersey 3 and OKHttp) runs in a todo server both
+# streaming and polling, a job each with a FeatureHub of its own. Every job runs the JavaScript SDK's cucumber tests, and
+# this repository's own (examples/todo-server-tests), which also check the OKHttp client and its feature updater
+# (TestClient); these run again reading their features from the todo server's GET /features (FEATUREHUB_SNAPSHOT_URL).
 #
-# It starts on every pull request (and each push to one), but waits for approval before running anything: the job uses
-# the `e2e` environment, whose required reviewers approve it from the pull request's checks or the Actions tab. Waiting
-# for approval, or failing, never blocks a merge, as long as `e2e-tests` is not added to the required checks of a
+# It starts on every pull request (and each push to one), but waits for approval before running anything: the approve job
+# uses the `e2e` environment, whose required reviewers approve it from the pull request's checks or the Actions tab. Waiting
+# for approval, or failing, never blocks a merge, as long as no `e2e` check is added to the required checks of a
 # branch protection rule or ruleset (only checks named there are enforced). A newer push cancels a run still waiting.
 #
 # Setup (once): Settings -> Environments -> New environment `e2e`, tick "Required reviewers" and add who may approve;
@@ -29,12 +29,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  e2e:
-    name: e2e-tests
-    # the environment's required reviewers must approve each run before it starts
+  approve:
+    name: e2e-approve
+    # the environment's required reviewers must approve each run before it starts: once, for every job below
     environment: e2e
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    permissions: {}
+    steps:
+      - run: echo "approved"
+
+  e2e:
+    name: e2e ${{ matrix.server }} server, ${{ matrix.client }} client, ${{ matrix.mode }}
+    needs: approve
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      # one client failing says nothing about the others
+      fail-fast: false
+      matrix:
+        mode: [streaming, polling]
+        server: [jersey3, jersey2]
+        client: [jersey, okhttp]
+        exclude:
+          # the Jersey 2 todo server only has the Jersey 2 client
+          - server: jersey2
+            client: okhttp
     permissions:
       contents: read
       packages: read # to pull the FeatureHub images from GHCR
@@ -62,7 +81,7 @@ jobs:
         # the build stage holds the whole repository built, with the Java tests ready to run
         run: |
           docker build --target build -t java-sdk-build:e2e .
-          docker build -t todo-server:e2e .
+          docker build --build-arg example=todo-java-${{ matrix.server }} -t todo-server:e2e .
 
       - name: Wait for party-server to be ready
         run: |
@@ -104,13 +123,28 @@ jobs:
           # the todo server serves many users (and its features to its own clients), so it needs the client evaluated key
           grep -v FEATUREHUB_SERVER_API_KEY adk-env/server.env > adk-env/client.env
 
-      - name: Run todo-server in streaming mode (the default) with the Jersey client
+      - name: Write the env file for ${{ matrix.mode }}
+        # for the todo server and the Java tests. Streaming is the default, so needs nothing; polling test mode
+        # (FEATUREHUB_TEST_POLLING, for test processes only) lets them poll every second
+        run: |
+          touch adk-env/mode.env adk-env/js.env
+          if [ "${{ matrix.mode }}" = "polling" ]; then
+            echo "FEATUREHUB_TEST_POLLING=true" >> adk-env/mode.env
+            echo "FEATUREHUB_CONNECT_INTERVAL=1s" >> adk-env/mode.env
+            # the JavaScript tests read this in milliseconds, to wait long enough for the todo-server to poll (and poll
+            # themselves at that interval)
+            echo "FEATUREHUB_POLLING_INTERVAL=5000" >> adk-env/js.env
+          fi
+
+      - name: Run todo-server
         run: |
           docker run -d \
             --network ${{ job.container.network }} \
             --name todo-server \
             -p 8099:8099 \
+            -e FEATUREHUB_CLIENT=${{ matrix.client }} \
             --env-file adk-env/client.env \
+            --env-file adk-env/mode.env \
             todo-server:e2e
 
       - name: Wait for todo-server to be ready
@@ -128,7 +162,7 @@ jobs:
           docker logs todo-server
           exit 1
 
-      - name: Run the JavaScript todo-server tests against streaming
+      - name: Run the JavaScript todo-server tests
         # this step can hang, so force a timeout
         timeout-minutes: 10
         run: |
@@ -138,92 +172,29 @@ jobs:
             -v $PWD/adk-env:/opt/e2e \
             -e APP_SERVER_URL=http://todo-server:8099 \
             --env-file adk-env/client.env \
-            --name jsdk-sse-client \
+            --env-file adk-env/js.env \
+            --name jsdk-client \
             ghcr.io/featurehub-io/featurehub-javascript-sdk:main \
-            /bin/bash -c "cd examples/todo-server-tests && pnpm run test --tags @todo-api" | tee jsdk-sse-client.log
+            /bin/bash -c "cd examples/todo-server-tests && pnpm run test --tags @todo-api" | tee jsdk-client.log
           # an image without the @todo-api scenarios would run none and pass
-          if grep -q "^0 scenarios" jsdk-sse-client.log; then
+          if grep -q "^0 scenarios" jsdk-client.log; then
             echo "the JavaScript todo-server tests ran no scenarios"
             exit 1
           fi
 
-      - name: Run the Java todo-server tests against streaming
-        # this SDK's client streams too; every scenario, the featurehub-only ones (the feature updater and locking)
-        # included
+      - name: Run the Java todo-server tests
+        # this SDK's OKHttp client connects as the todo server does; every scenario, the featurehub-only ones (the
+        # feature updater and locking) included
         timeout-minutes: 10
         run: |
           docker run --rm \
             --network ${{ job.container.network }} \
             -e APP_SERVER_URL=http://todo-server:8099 \
             --env-file adk-env/client.env \
-            --name java-sse-client \
+            --env-file adk-env/mode.env \
+            --name java-client \
             java-sdk-build:e2e \
             sh -c "cd examples/todo-server-tests && mvn -B test -Dgroups='todo-api | featurehub-only'"
-
-      - name: Run todo-server again in polling mode with the OKHttp client
-        # polling test mode (FEATUREHUB_TEST_POLLING, for test processes only) lets it poll every second
-        run: |
-          docker rm -f todo-server
-          docker run -d \
-            --network ${{ job.container.network }} \
-            -e FEATUREHUB_TEST_POLLING=true \
-            -e FEATUREHUB_CONNECT_INTERVAL=1s \
-            -e FEATUREHUB_CLIENT=okhttp \
-            --name todo-server \
-            -p 8099:8099 \
-            --env-file adk-env/client.env \
-            todo-server:e2e
-
-      - name: Wait for todo-server to be ready again
-        run: |
-          echo "Waiting for todo-server on port 8099..."
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:8099/health/readiness > /dev/null 2>&1; then
-              echo "todo-server is ready"
-              exit 0
-            fi
-            echo "  attempt $i/30 - not ready yet, retrying in 2s"
-            sleep 2
-          done
-          echo "todo-server did not become ready in time"
-          docker logs todo-server
-          exit 1
-
-      - name: Run the JavaScript todo-server tests against polling
-        # the JavaScript tests read FEATUREHUB_POLLING_INTERVAL in milliseconds, to wait long enough for the todo-server
-        # to poll (and poll themselves at that interval)
-        timeout-minutes: 10
-        run: |
-          set -o pipefail
-          docker run --rm \
-            --network ${{ job.container.network }} \
-            -v $PWD/adk-env:/opt/e2e \
-            -e FEATUREHUB_POLLING_INTERVAL=5000 \
-            -e APP_SERVER_URL=http://todo-server:8099 \
-            --env-file adk-env/client.env \
-            --name jsdk-poll-client \
-            ghcr.io/featurehub-io/featurehub-javascript-sdk:main \
-            /bin/bash -c "cd examples/todo-server-tests && pnpm run test --tags @todo-api" | tee jsdk-poll-client.log
-          # an image without the @todo-api scenarios would run none and pass
-          if grep -q "^0 scenarios" jsdk-poll-client.log; then
-            echo "the JavaScript todo-server tests ran no scenarios"
-            exit 1
-          fi
-
-      - name: Run the Java todo-server tests against polling
-        # FEATUREHUB_CONNECT_INTERVAL: the todo server's interval, which this SDK's client polls at too (in test mode, as
-        # the todo server does)
-        timeout-minutes: 10
-        run: |
-          docker run --rm \
-            --network ${{ job.container.network }} \
-            -e APP_SERVER_URL=http://todo-server:8099 \
-            -e FEATUREHUB_TEST_POLLING=true \
-            -e FEATUREHUB_CONNECT_INTERVAL=1s \
-            --env-file adk-env/client.env \
-            --name java-poll-client \
-            java-sdk-build:e2e \
-            sh -c "cd examples/todo-server-tests && mvn -B test -Dgroups=todo-api"
 
       - name: Run the Java todo-server tests reading features from the todo server
         # this SDK's client polls the todo server's GET /features (EdgeFeatureHubConfig.forFeaturesUrl) instead of Edge,
@@ -251,6 +222,4 @@ jobs:
 
       - name: Tear down
         if: always()
-        run: >-
-          docker rm -f todo-server featurehub-setup jsdk-sse-client jsdk-poll-client java-sse-client java-poll-client
-          java-snapshot-client 2>/dev/null || true
+        run: docker rm -f todo-server featurehub-setup jsdk-client java-client java-snapshot-client 2>/dev/null || true

@@ -11,18 +11,20 @@
 # the OKHttp client rather than Jersey's.
 FROM maven:3.9-eclipse-temurin-21 AS build
 
-ARG example=todo-java-jersey3
-
 WORKDIR /src
 COPY . /src/
 
 RUN cd support && mvn -B -q -DskipTests -f pom-tiles.xml install \
-  && cd .. && mvn -B -q -DskipTests install \
-  && cd examples/$example && mvn -B -q dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=/app/lib \
-  && cp $(ls target/$example-*.jar | grep -v -e '-sources.jar' -e '-javadoc.jar' -e '-tests.jar') /app/app.jar
+  && cd .. && mvn -B -q -DskipTests install
 
 # the Java todo-server tests: without FEATUREHUB_EDGE_URL they skip, but running them fetches everything they need
 RUN cd examples/todo-server-tests && mvn -B -q test
+
+# last, so building the other todo server only repeats this
+ARG example=todo-java-jersey3
+RUN cd examples/$example \
+  && mvn -B -q dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=/app/lib \
+  && cp $(ls target/$example-*.jar | grep -v -e '-sources.jar' -e '-javadoc.jar' -e '-tests.jar') /app/app.jar
 
 FROM eclipse-temurin:21-jre
 
