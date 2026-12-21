@@ -259,4 +259,55 @@ class RepositoryReadinessSpec extends Specification {
     then:
       told == [Readiness.Ready, Readiness.Stale, Readiness.NotReady]
   }
+
+  def "readiness-transitions: closing while Ready is still being told ends with NotReady, after Ready"() {
+    given: "a repository whose listeners are told on their own thread"
+      def pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+      def threaded = new ClientFeatureRepository(pool)
+      def heard = Collections.synchronizedList([])
+      def telling = new java.util.concurrent.CountDownLatch(1)
+      def release = new java.util.concurrent.CountDownLatch(1)
+      threaded.addReadinessListener({ r ->
+        if (r == Readiness.Ready) {
+          telling.countDown()
+          release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        heard << r
+      })
+    when: "the features arrive and the listener is still being told Ready when the repository closes"
+      threaded.updateFeatures([fs('ling', true)])
+      telling.await(5, java.util.concurrent.TimeUnit.SECONDS)
+      def closing = java.util.concurrent.CompletableFuture.runAsync { threaded.close() }
+      Thread.sleep(200)
+      release.countDown()
+      closing.get(5, java.util.concurrent.TimeUnit.SECONDS)
+    then: "it hears Ready, then Stale and NotReady, all before close returned"
+      heard == [Readiness.NotReady, Readiness.Ready, Readiness.Stale, Readiness.NotReady]
+    cleanup:
+      pool?.shutdownNow()
+  }
+
+  def "a listener that closes the repository is told of the close after what it is being told"() {
+    given:
+      def pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+      def threaded = new ClientFeatureRepository(pool)
+      def heard = Collections.synchronizedList([])
+      def done = new java.util.concurrent.CountDownLatch(1)
+      threaded.addReadinessListener({ r ->
+        heard << r
+        if (r == Readiness.Ready) {
+          threaded.close()
+        }
+        if (heard.size() == 4) {
+          done.countDown()
+        }
+      })
+    when:
+      threaded.updateFeatures([fs('ling', true)])
+    then:
+      done.await(5, java.util.concurrent.TimeUnit.SECONDS)
+      heard == [Readiness.NotReady, Readiness.Ready, Readiness.Stale, Readiness.NotReady]
+    cleanup:
+      pool?.shutdownNow()
+  }
 }

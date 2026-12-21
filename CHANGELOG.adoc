@@ -71,6 +71,11 @@ Also:
 - a polling mode chosen again after `closeEdge()` is used. It polled once and stopped.
 - security fixes in dependencies: `common-jacksonv2` uses Jackson 2.21.10 and `common-jacksonv3` Jackson 3.1.10, and the
   OpenTelemetry adapter is built against OpenTelemetry 1.69.1 (it uses the version your application provides).
+- with polling, a rejection (4xx) of a server evaluated context that has since changed no longer stops polling: the new
+  context is asked for. An answer for the old context can no longer make readiness `Ready` while the new one is on its
+  way.
+- closing the repository tells readiness listeners after any change they haven't yet been told, so the last they hear
+  is `NotReady`. A listener could hear `Ready` after it. `close` waits up to 2 seconds for a listener being told.
 - closing a Jersey `RestClient` or `SnapshotClient` closes the JAX-RS client it made, which was left open with its
   connections. If you override `RestClient.makeClient`, a `FeatureServiceImpl` it returns now has its client closed too.
 - closing an OKHttp `SnapshotClient` no longer shuts down an `OkHttpClient` you gave it.

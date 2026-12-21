@@ -17,6 +17,8 @@ class OrderedTasks {
   // guarded by itself, as is running
   private final Queue<Runnable> tasks = new ArrayDeque<>();
   private boolean running;
+  // the thread running them, if any
+  private Thread drainer;
 
   OrderedTasks(@NotNull Consumer<Runnable> executor) {
     this.executor = executor;
@@ -50,7 +52,51 @@ class OrderedTasks {
     }
   }
 
+  /**
+   * Runs the tasks added so far, and any added meanwhile, before returning: here, or by waiting for the thread already
+   * running them. Called from one of the tasks it returns at once, and the rest run after that task.
+   *
+   * @param timeoutMs how long to wait for a thread already running them: if they still are, they finish there
+   */
+  void finish(long timeoutMs) {
+    final long until = System.currentTimeMillis() + timeoutMs;
+
+    synchronized (tasks) {
+      if (drainer == Thread.currentThread()) {
+        return;
+      }
+
+      while (running) {
+        final long wait = until - System.currentTimeMillis();
+
+        if (wait <= 0) {
+          log.warn("[featurehub-sdk] gave up waiting for listeners to finish");
+          return;
+        }
+
+        try {
+          tasks.wait(wait);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+      }
+
+      if (tasks.isEmpty()) {
+        return;
+      }
+
+      running = true;
+    }
+
+    drain();
+  }
+
   private void drain() {
+    synchronized (tasks) {
+      drainer = Thread.currentThread();
+    }
+
     while (true) {
       final Runnable task;
 
@@ -59,6 +105,8 @@ class OrderedTasks {
 
         if (task == null) {
           running = false;
+          drainer = null;
+          tasks.notifyAll();
           return;
         }
       }

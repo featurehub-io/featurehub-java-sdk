@@ -309,4 +309,11 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     then:
       requests.made == ['poll']
   }
+
+  def "contextChanging is passed to the client, so it ignores an answer for the old context"() {
+    when:
+      service.contextChanging('userkey=chago', 'sha-chago')
+    then:
+      1 * inner.contextChanging('userkey=chago', 'sha-chago')
+  }
 }

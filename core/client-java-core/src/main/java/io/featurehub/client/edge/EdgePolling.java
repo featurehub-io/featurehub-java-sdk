@@ -195,7 +195,8 @@ public class EdgePolling {
       }
 
       // a context changed while this was in flight: the answer is for the old context, so neither its features nor
-      // its ETag are kept (polling.etag)
+      // its ETag are kept (polling.etag). They are applied holding the lock, so a context can't start changing between
+      // the check and the features reaching the repository (which would make it Ready with the old context's).
       synchronized (lock) {
         if (request.generation != contextGeneration) {
           log.trace("[featurehub-sdk] ignoring a polling response for a context that has since changed");
@@ -208,19 +209,27 @@ public class EdgePolling {
         if (configuredIntervalMs > 0) {
           intervalMs = smallest == null ? configuredIntervalMs : smallest * 1000L;
         }
-      }
 
-      repository.updateFeatures(states, SOURCE);
+        repository.updateFeatures(states, SOURCE);
 
-      if (status == 236) {
-        stopForGood();
-        repository.markEnvironmentStale();
+        if (status == 236) {
+          stopForGood();
+          repository.markEnvironmentStale();
+        }
       }
     } else if (status == 304) {
       // nothing has changed: the ETag is kept and sent again (polling.etag)
       log.trace("[featurehub-sdk] no change");
     } else if (status >= 400 && status < 500) {
-      // the key is rejected, 429 included: it will not change by asking again
+      // the key is rejected, 429 included: it will not change by asking again. A rejection of a context that has since
+      // been replaced (its header, say) says nothing about the new one, which is asked for next
+      synchronized (lock) {
+        if (request.generation != contextGeneration) {
+          log.warn("[featurehub-sdk] FeatureHub rejected the request ({}) for a context that has since changed", status);
+          return;
+        }
+      }
+
       log.error("[featurehub-sdk] FeatureHub rejected the request ({}), polling has stopped", status);
       stopForGood();
       repository.notify(SSEResultState.FAILURE, SOURCE);

@@ -24,6 +24,7 @@ class ServerEvalContextSpec extends Specification {
       scc.clear().build().get()
     then: ""
       2 * repo.contextChanging()
+      2 * edge.contextChanging(_, _)
       3 * edge.contextAttributes(_)
       _ * repo.isConnectionFailed() >> false
       _ * repo.isEnvironmentStale() >> false
@@ -38,5 +39,24 @@ class ServerEvalContextSpec extends Specification {
       3 * repo.execute { Runnable cmd -> cmd.run() }
       _ * repo.getExecutor() >> null
       0 * _
+  }
+
+  def "the connection is told of a new context before readiness goes Stale, so an old answer can't make it Ready"() {
+    given:
+      def scc = new ServerEvalFeatureContext(repo, edge)
+      repo.isConnectionFailed() >> false
+      repo.isEnvironmentStale() >> false
+      repo.getExecutor() >> null
+      repo.execute(_) >> { Runnable cmd -> cmd.run() }
+    when:
+      scc.userKey('kornaphat').build().get()
+    then:
+      1 * edge.contextAttributes([userkey: ['kornaphat']])
+    then:
+      1 * edge.contextChanging('userkey=kornaphat', _)
+    then:
+      1 * repo.contextChanging()
+    then:
+      1 * edge.contextChange('userkey=kornaphat', _) >> CompletableFuture.completedFuture(scc)
   }
 }

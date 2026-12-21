@@ -303,4 +303,44 @@ class EdgePollingSpec extends Specification {
       p.request() == null
       p.stopped
   }
+
+  @Unroll
+  def "a #status for a context that has since changed neither stops polling nor fails: the new context is asked for"() {
+    given:
+      def p = polling()
+      p.contextChange('userkey=ling', 'sha-ling')
+      def inFlight = p.request()
+    when:
+      p.contextChange('userkey=orm', 'sha-orm')
+      p.response(inFlight, status, null, null)
+    then:
+      0 * repo.notify(*_)
+      !p.stopped
+      p.request().url.contains('contextSha=sha-orm')
+    where:
+      status << [400, 403]
+  }
+
+  def "a context can't start changing while an answer's features are being applied"() {
+    given:
+      def p = polling()
+      def applying = new java.util.concurrent.CountDownLatch(1)
+      def finish = new java.util.concurrent.CountDownLatch(1)
+      repo.updateFeatures(_, _) >> { applying.countDown(); finish.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+      def answer = java.util.concurrent.CompletableFuture.runAsync {
+        p.response(p.request(), 200, '"etag-ling"', "[${env('e1', "[${feature('ling')}]")}]")
+      }
+      applying.await(5, java.util.concurrent.TimeUnit.SECONDS)
+    when: "a context change starts while the features are being applied"
+      def change = java.util.concurrent.CompletableFuture.runAsync { p.contextChange('userkey=orm', 'sha-orm') }
+      Thread.sleep(200)
+    then: "it waits for them"
+      !change.done
+    when:
+      finish.countDown()
+      answer.get(5, java.util.concurrent.TimeUnit.SECONDS)
+      change.get(5, java.util.concurrent.TimeUnit.SECONDS)
+    then: "and then clears the old context's ETag"
+      p.etag == null
+  }
 }

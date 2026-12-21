@@ -186,18 +186,26 @@ public class SnapshotPolling {
 
         etag = etagHeader != null ? etagHeader : (snapshot.getSha() != null ? SnapshotSha.etag(snapshot.getSha()) : null);
         etagUrl = etag == null ? null : request.url;
-      }
 
-      repository.updateFeatures(snapshot.getFeatures(), SOURCE);
+        // applied holding the lock, so a context can't start changing between the check and the features reaching the
+        // repository (which would make it Ready with the old context's)
+        repository.updateFeatures(snapshot.getFeatures(), SOURCE);
+      }
     } else if (status == 304) {
       log.trace("[featurehub-sdk] no change");
     } else if (status >= 400 && status < 500 && status != 429) {
-      log.error("[featurehub-sdk] the features server rejected the request ({}), polling has stopped", status);
-
       synchronized (lock) {
+        // a rejection of a context that has since been replaced says nothing about the new one, which is asked for next
+        if (request.generation != generation) {
+          log.warn("[featurehub-sdk] the features server rejected the request ({}) for a context that has since changed",
+            status);
+          return;
+        }
+
         stopped = true;
       }
 
+      log.error("[featurehub-sdk] the features server rejected the request ({}), polling has stopped", status);
       repository.notify(SSEResultState.FAILURE, SOURCE);
     } else {
       // 5xx and 429 (your server, or a gateway in front of it, may rate-limit): retried

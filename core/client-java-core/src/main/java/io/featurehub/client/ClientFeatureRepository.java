@@ -70,6 +70,8 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       Collections.synchronizedMap(new LinkedHashMap<>());
   // readiness changes and connection events. Added to while holding stateLock, so they are told in the order they
   // happened
+  /** How long close waits for a listener still being told something. */
+  private static final long CLOSE_WAIT_MS = 2000;
   private final OrderedTasks notifications = new OrderedTasks(this::execute);
   private final List<Callback<UsageEvent>> usageHandlers = new ArrayList<>();
   private UsageProvider usageProvider = new UsageProvider.DefaultUsageProvider();
@@ -429,10 +431,11 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     closeListeners();
     features.clear();
 
-    // the features are cleared: Ready goes to Stale then NotReady, never straight to NotReady
-    final List<Readiness> changes = new ArrayList<>();
-
+    // the features are cleared: Ready goes to Stale then NotReady, never straight to NotReady. They are told after
+    // any change still waiting to be told, so the last a listener hears is NotReady
     synchronized (stateLock) {
+      final List<Readiness> changes = new ArrayList<>();
+
       if (readiness == Readiness.Ready) {
         changes.add(Readiness.Stale);
       }
@@ -442,9 +445,14 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       }
 
       readiness = Readiness.NotReady;
+
+      // the listeners now, as they are cleared below
+      final List<Callback<Readiness>> listeners = new ArrayList<>(readinessListeners);
+      notifications.add(() -> changes.forEach(r -> listeners.forEach(rl -> tell(rl.callback, r))));
     }
 
-    changes.forEach(r -> readinessListeners.forEach(rl -> tell(rl.callback, r)));
+    // told before close returns, unless a listener is slow: it then hears them on the thread telling it
+    notifications.finish(CLOSE_WAIT_MS);
     readinessListeners.clear();
     connectionEventListeners.clear();
 

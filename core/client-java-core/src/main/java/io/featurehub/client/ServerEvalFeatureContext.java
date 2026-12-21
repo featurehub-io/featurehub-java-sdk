@@ -36,6 +36,9 @@ public class ServerEvalFeatureContext extends BaseClientContext {
   @Override
   public Future<ClientContext> build() {
     String newHeader = FeatureStateUtils.generateXFeatureHubHeaderFromMap(attributes);
+    final String contextSha = FeatureStateUtils.contextSha(newHeader);
+    // before anything is told of the change: a client that sends the attributes themselves builds its request from them
+    edgeService.contextAttributes(attributes);
 
     if (newHeader != null || xHeader != null) {
       if ((newHeader != null && xHeader == null) || newHeader == null || !newHeader.equals(xHeader)) {
@@ -44,13 +47,15 @@ public class ServerEvalFeatureContext extends BaseClientContext {
         // once the connection has stopped for good nothing can be fetched, so the context is only recorded
         // (featurehub-protocol.yaml providers.context_change)
         if (!repository.isConnectionFailed() && !repository.isEnvironmentStale()) {
+          // the connection first, so an answer for the old context that arrives now is ignored rather than making
+          // the repository Ready again with the old context's features
+          edgeService.contextChanging(newHeader, contextSha);
           repository.contextChanging();
         }
       }
     }
 
-    edgeService.contextAttributes(attributes);
-    Future<?> change = edgeService.contextChange(newHeader, FeatureStateUtils.contextSha(newHeader));
+    Future<?> change = edgeService.contextChange(newHeader, contextSha);
 
     xHeader = newHeader;
 

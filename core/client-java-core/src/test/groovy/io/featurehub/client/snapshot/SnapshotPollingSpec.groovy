@@ -198,4 +198,41 @@ class SnapshotPollingSpec extends Specification {
     then:
       !p.request().headers.containsKey('If-None-Match')
   }
+
+  def "a rejection for a context that has since changed neither stops polling nor fails: the new context is asked for"() {
+    given:
+      def p = polling()
+      p.contextChange('userkey=ling')
+      def req = p.request()
+    when:
+      p.contextChange('userkey=orm')
+      p.response(req, 403, null, null)
+    then:
+      0 * repo.notify(*_)
+      !p.stopped
+      p.request().url.endsWith('userkey=orm')
+  }
+
+  def "a context can't start changing while a snapshot's features are being applied"() {
+    given:
+      def p = polling()
+      p.contextChange('userkey=ling')
+      def applying = new java.util.concurrent.CountDownLatch(1)
+      def finish = new java.util.concurrent.CountDownLatch(1)
+      repo.updateFeatures(_, _) >> { applying.countDown(); finish.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+      def req = p.request()
+      def answer = java.util.concurrent.CompletableFuture.runAsync { p.response(req, 200, '"e1"', body) }
+      applying.await(5, java.util.concurrent.TimeUnit.SECONDS)
+    when:
+      def change = java.util.concurrent.CompletableFuture.runAsync { p.contextChange('userkey=orm') }
+      Thread.sleep(200)
+    then:
+      !change.done
+    when:
+      finish.countDown()
+      answer.get(5, java.util.concurrent.TimeUnit.SECONDS)
+      change.get(5, java.util.concurrent.TimeUnit.SECONDS)
+    then:
+      p.etag == null
+  }
 }

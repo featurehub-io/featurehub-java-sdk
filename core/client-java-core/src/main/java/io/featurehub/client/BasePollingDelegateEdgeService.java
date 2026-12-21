@@ -207,6 +207,17 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
    * ALL BELOW ARE PURE DELEGATES
    *
    */
+  /**
+   * The context is about to change: the client is told now, so an answer in flight for the old context is ignored.
+   * {@link #contextChange(String, String)} then asks for the new one, once any request in flight has finished.
+   */
+  @Override
+  public void contextChanging(@Nullable String newHeader, @NotNull String contextSha) {
+    synchronized (edgeService) {
+      edgeService.contextChanging(newHeader, contextSha);
+    }
+  }
+
   @Override
   public void contextAttributes(@NotNull Map<String, List<String>> attributes) {
     edgeService.contextAttributes(attributes);
