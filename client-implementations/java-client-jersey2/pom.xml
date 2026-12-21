@@ -137,7 +137,8 @@
               <inputSpec>https://api.dev.featurehub.io/edge/1.1.10.yaml</inputSpec>
               <generatorName>jersey3-api</generatorName>
               <generateApis>true</generateApis>
-              <generateModels>true</generateModels>
+              <!-- they are in java-client-api -->
+              <generateModels>false</generateModels>
 
               <additionalProperties>
                 <additionalProperty>jersey2</additionalProperty>

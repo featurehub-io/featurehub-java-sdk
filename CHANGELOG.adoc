@@ -40,6 +40,8 @@ Changed behaviour:
 Also:
 
 - active polling polls once per interval. Once a context had been built it polled twice, for as long as it ran.
+- the Jersey 2 client's jar no longer contains its own, older copies of the feature models. Whichever jar came first on
+  the classpath won, so an application could fail with a `NoSuchMethodError` on one machine and not on another.
 - the `X-SDK` header names the client that sent the request. It named whichever client was used first in the JVM, so
   e.g. a streaming client was reported as the REST one if both were used.
 - the `x-featurehub` header and `contextSha` are built exactly as the FeatureHub protocol specifies, so every SDK sends the same values for the same context: keys and values are encoded as JavaScript's `encodeURIComponent` does (a space is `%20`, no longer `+`), and attributes with no value are left out. Edge decodes both forms, so feature evaluation is unchanged; a CDN in front of Edge sees each context's cache key change once.
