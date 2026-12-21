@@ -22,8 +22,7 @@ public class Conversion {
     if (value == null) return null;
 
     if (type == FeatureValueType.NUMBER) {
-      if (value instanceof Number) return new BigDecimal(value.toString());
-      try {
+      try { // NaN and Infinity are Numbers a BigDecimal can't hold
         return new BigDecimal(value.toString());
       } catch (Exception e) {
         log.debug("Cannot convert '{}' to a number for key '{}'", value, key);

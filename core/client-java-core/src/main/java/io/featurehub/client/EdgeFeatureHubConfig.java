@@ -85,7 +85,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     this.realtimeUrl = "";
     this.edgeUrl = "";
     this.serverEvaluation = false;
-    this.environmentId = UUID.randomUUID();
+    this.environmentId = NO_API_KEY_ENVIRONMENT_ID;
     this.edgeType = EdgeType.REST_PASSIVE;
     this.interval = Duration.ZERO;
     this.edgeUrlQuery = null;
@@ -180,6 +180,15 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
       throw new RuntimeException("Cannot use empty list of sdk keys");
     }
 
+    // an empty one counts as not given (featurehub-protocol.yaml providers.validation_errors)
+    if (edgeUrl == null || edgeUrl.trim().isEmpty()) {
+      throw new FeatureHubValidationException("the FeatureHub Edge URL is empty");
+    }
+
+    if (apiKeys.stream().anyMatch(k -> k == null || k.trim().isEmpty())) {
+      throw new FeatureHubValidationException("the FeatureHub API key is empty");
+    }
+
     serverEvaluation = !FeatureHubConfig.sdkKeyIsClientSideEvaluated(apiKeys);
 
     // a query string on the host is kept, and sent before the SDK's own parameters
@@ -218,10 +227,27 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
 
     this.featuresUrl = null;
 
-    String apiKey = apiKeys.get(0);
-    String[] parts = apiKey.split("/");
     // as we only use it in streaming, and streaming only supports 1 API key...
-    environmentId = UUID.fromString(parts.length == 3 ? parts[1] : parts[0]);
+    environmentId = environmentIdOf(apiKeys.get(0));
+  }
+
+  /**
+   * The middle part of "portfolio/environment/key" or the first of "environment/key", otherwise the placeholder
+   * (feature-store.yaml store.target.derived.environmentId): it is for FeatureHub to say the key is wrong.
+   */
+  private static UUID environmentIdOf(@NotNull String apiKey) {
+    final String[] parts = apiKey.split("/");
+
+    if (parts.length == 2 || parts.length == 3) {
+      try {
+        return UUID.fromString(parts[parts.length - 2]);
+      } catch (IllegalArgumentException e) {
+        // not a FeatureHub environment id
+      }
+    }
+
+    log.warn("[featurehub-sdk] the API key does not look like a FeatureHub API key, it has no environment id");
+    return NO_API_KEY_ENVIRONMENT_ID;
   }
 
   public UUID getEnvironmentId() {

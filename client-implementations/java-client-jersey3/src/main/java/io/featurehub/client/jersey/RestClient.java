@@ -99,6 +99,11 @@ public class RestClient implements EdgeService {
   }
 
   @Override
+  public void contextChanging(@Nullable String newHeader, @NotNull String contextSha) {
+    polling.contextChange(newHeader, contextSha);
+  }
+
+  @Override
   public @NotNull Future<Readiness> contextChange(@Nullable String newHeader, @NotNull String contextSha) {
     polling.contextChange(newHeader, contextSha);
     return poll();

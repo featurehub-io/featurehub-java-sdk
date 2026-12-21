@@ -7,17 +7,21 @@ import io.featurehub.sse.model.FeatureValueType;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * The features a snapshot server serves for one request, with their sha (feature-snapshot-protocol.yaml
  * encoding.feature_snapshot): {@code {"sha": "...", "features": [FeatureState, ...]}}.
  */
 public class FeatureSnapshot {
+  private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
   @Nullable private final String sha;
   @NotNull private final List<FeatureState> features;
 
@@ -89,7 +93,7 @@ public class FeatureSnapshot {
       return decode(mapper, (String) data);
     }
 
-    final Object features;
+    Object features;
     String sha = null;
 
     if (data instanceof Map) {
@@ -111,6 +115,7 @@ public class FeatureSnapshot {
       check(feature);
     }
 
+    features = withUuids((List<?>) features);
     final List<FeatureState> states;
 
     try {
@@ -122,6 +127,29 @@ public class FeatureSnapshot {
 
     FeatureStateJson.restoreEmptyStrings((List<?>) features, states);
     return new FeatureSnapshot(sha, states);
+  }
+
+  /**
+   * An id is any string in a snapshot (another SDK's local YAML features have ids such as "fe6e9d24"), but a UUID
+   * here, so any other is replaced with a UUID made from it, always the same one. FeatureHub's own are all UUIDs.
+   */
+  private static List<Object> withUuids(List<?> features) {
+    final List<Object> result = new ArrayList<>(features.size());
+
+    for (Object feature : features) {
+      final Map<Object, Object> f = new LinkedHashMap<>((Map<?, ?>) feature);
+      f.computeIfPresent("id", (k, id) -> uuid(id));
+      f.computeIfPresent("environmentId", (k, id) -> uuid(id));
+      result.add(f);
+    }
+
+    return result;
+  }
+
+  private static String uuid(Object id) {
+    final String text = id.toString();
+    return UUID_TEXT.matcher(text).matches() ? text :
+      UUID.nameUUIDFromBytes(text.getBytes(StandardCharsets.UTF_8)).toString();
   }
 
   private static void check(Object feature) {

@@ -339,4 +339,42 @@ class EdgeRetryerSpec extends Specification {
     cleanup:
       real.close()
   }
+
+  def "the wait after a 5xx is longer than after a network error, unless told otherwise"() {
+    when:
+      def byDefault = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().withInitialRetryDelayMs(2000).build()
+      def told = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().withServerErrorRetryDelayMs(700).build()
+    then:
+      byDefault.initialRetryDelayMs == 2000
+      byDefault.serverErrorRetryDelayMs == 6000
+      told.serverErrorRetryDelayMs == 700
+    cleanup:
+      byDefault?.close()
+      told?.close()
+  }
+
+  def "a 5xx is backed off from its own delay, and each one longer than the last"() {
+    given:
+      def waits = []
+      def pool = Mock(ExecutorService)
+      pool.submit(_ as Runnable) >> { Runnable r -> r.run(); null }
+      def retryer = new EdgeRetryer(1, 0, 0, 10, 30_000, 5000, 300, 2.0d, 1000, 4000) {
+        @Override
+        protected ExecutorService makeExecutorService() { return pool }
+
+        @Override
+        long calculateBackoff(int baseTime, int backoff) {
+          waits << baseTime
+          return 0
+        }
+      }
+      def reconnector = Mock(EdgeReconnector)
+    when:
+      retryer.edgeResult(EdgeConnectionState.SERVER_ERROR, reconnector)
+      retryer.edgeResult(EdgeConnectionState.SERVER_ERROR, reconnector)
+      retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
+    then:
+      waits == [4000, 8000, 4000]
+      3 * reconnector.reconnect()
+  }
 }

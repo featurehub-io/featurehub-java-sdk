@@ -1,5 +1,6 @@
 package io.featurehub.client
 
+import io.featurehub.client.edge.EdgeRetryer
 import spock.lang.Specification
 import spock.lang.Unroll
 
@@ -136,5 +137,21 @@ class FeatureHubEnvironmentSpec extends Specification {
       '0.5'  | null
       '2s'   | null
       'uni'  | null
+  }
+
+  def "a duration longer than an int of milliseconds is the longest there can be, not a negative one"() {
+    given:
+      FeatureHubEnvironment.setSource { name -> name.startsWith('FEATUREHUB_SSE_') && !name.endsWith('MULTIPLIER') ? '1000h' : null }
+    when:
+      def retryer = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().build()
+    then:
+      retryer.serverReadTimeoutMs == Integer.MAX_VALUE
+      retryer.serverConnectTimeoutMs == Integer.MAX_VALUE
+      retryer.initialRetryDelayMs == Integer.MAX_VALUE
+      retryer.serverErrorRetryDelayMs == Integer.MAX_VALUE
+      retryer.maximumBackoffTimeMs == Integer.MAX_VALUE
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+      retryer?.close()
   }
 }

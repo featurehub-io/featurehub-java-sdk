@@ -84,7 +84,7 @@ class StreamingConnectionTrackerSpec extends Specification {
     when:
       tracker.connectionLost(connection, 503, reconnector)
     then:
-      1 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
+      1 * retryer.edgeResult(EdgeConnectionState.SERVER_ERROR, reconnector)
       _ * repository.getReadiness() >> Readiness.NotReady
       0 * repository.notify(*_)
       future.done
@@ -108,10 +108,10 @@ class StreamingConnectionTrackerSpec extends Specification {
       401    | EdgeConnectionState.API_KEY_NOT_FOUND
       403    | EdgeConnectionState.API_KEY_NOT_FOUND
       429    | EdgeConnectionState.API_KEY_NOT_FOUND
-      503    | EdgeConnectionState.CONNECTION_FAILURE
-      500    | EdgeConnectionState.CONNECTION_FAILURE
-      101    | EdgeConnectionState.CONNECTION_FAILURE
-      302    | EdgeConnectionState.CONNECTION_FAILURE
+      503    | EdgeConnectionState.SERVER_ERROR
+      500    | EdgeConnectionState.SERVER_ERROR
+      101    | EdgeConnectionState.SERVER_ERROR
+      302    | EdgeConnectionState.SERVER_ERROR
   }
 
   def "once the retryer stops, those waiting are told we have failed"() {
@@ -675,5 +675,24 @@ class StreamingConnectionTrackerSpec extends Specification {
       1 * retryer.close()
       1 * repository.notify(SSEResultState.FAILURE, "streaming")
       0 * retryer.edgeResult(*_)
+  }
+
+  def "a #status is reported to the retryer as #state, however soon it came"() {
+    given:
+      shortMs = 10_000
+      def connection = tracker.claim(false)
+    when:
+      tracker.connectionLost(connection, status, reconnector)
+    then:
+      1 * retryer.edgeResult(state, reconnector)
+    where:
+      status | state
+      500    | EdgeConnectionState.SERVER_ERROR
+      503    | EdgeConnectionState.SERVER_ERROR
+      302    | EdgeConnectionState.SERVER_ERROR
+      103    | EdgeConnectionState.SERVER_ERROR
+      0      | EdgeConnectionState.CONNECTION_FAILURE
+      200    | EdgeConnectionState.CONNECTION_FAILURE
+      429    | EdgeConnectionState.API_KEY_NOT_FOUND
   }
 }

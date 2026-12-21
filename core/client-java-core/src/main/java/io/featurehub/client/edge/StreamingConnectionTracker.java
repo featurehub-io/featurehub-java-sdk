@@ -479,6 +479,12 @@ public class StreamingConnectionTracker<S> {
       return;
     }
 
+    if (EdgeStatus.isRetriedStatus(status)) {
+      // Edge is failing (a 5xx), or it isn't a valid answer (a 1xx or 3xx): backed off for longer than a network error
+      retryer.edgeResult(EdgeConnectionState.SERVER_ERROR, reconnector);
+      return;
+    }
+
     if (isShort) {
       // a short connection is a failure, and nothing it delivered resets the count of failures
       retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector);
@@ -491,8 +497,7 @@ public class StreamingConnectionTracker<S> {
       retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector);
     }
 
-    // a bye ends a connection cleanly. Without one (a 5xx, 1xx or 3xx, a network error, a timeout, or the stream just
-    // ending) it ended with an error, and is a failure: backed off
+    // a bye ends a connection cleanly. Without one (a network error, a timeout, or the stream just ending) it ended with an error, and is a failure: backed off
     retryer.edgeResult(connection.saidBye ? EdgeConnectionState.SERVER_SAID_BYE : EdgeConnectionState.CONNECTION_FAILURE,
       reconnector);
   }

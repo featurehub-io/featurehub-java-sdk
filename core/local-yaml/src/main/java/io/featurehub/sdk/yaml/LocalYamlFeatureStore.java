@@ -104,7 +104,12 @@ public class LocalYamlFeatureStore {
         if (value instanceof Boolean) return value;
         return Boolean.parseBoolean(value.toString());
       case NUMBER:
-        return new BigDecimal(value.toString());
+        try {
+          return new BigDecimal(value.toString());
+        } catch (NumberFormatException e) {
+          log.warn("'{}' is {}, which is not a number a feature can have, so it has no value", key, value);
+          return null;
+        }
       case STRING:
         return value == null ? null : value.toString();
       case JSON:

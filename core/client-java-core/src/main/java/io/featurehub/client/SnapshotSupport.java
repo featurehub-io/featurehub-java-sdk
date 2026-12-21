@@ -57,7 +57,7 @@ public final class SnapshotSupport {
       final BaseClientContext context = new BaseClientContext(repository, null);
       context.attrs(attributes);
 
-      final Applied applied = repository.applyFeature(fs.getStrategies(), key, fs.getId().toString(), context);
+      final Applied applied = repository.applyFeature(fs.getStrategies(), key, feature.getId(), context);
 
       if (applied.isMatched()) {
         return EvaluatedFeature.from(fs, applied.getValue(), applied.getStrategyId());

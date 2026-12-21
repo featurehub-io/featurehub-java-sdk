@@ -77,6 +77,15 @@ public class EdgeRetryer implements EdgeRetryService {
    * if the connectionk attempt to connect fails, how long do we wait before attempting to reconnect
    */
   private final int connectionFailureBackoffTimeMs;
+  /**
+   * if Edge answers with a status that may go away (a 5xx, say), how long do we wait before attempting to reconnect
+   */
+  private final int serverErrorBackoffTimeMs;
+  /**
+   * How many times longer than after a network error we wait after a 5xx, unless told otherwise, so that a failing
+   * Edge is not hammered (featurehub-protocol.yaml streaming.connection_errors.backoff).
+   */
+  private static final int SERVER_ERROR_BACKOFF_FACTOR = 3;
   private final int serverConnectTimeoutMs;
   private final JavascriptObjectMapper mapper = JavascriptServiceLoader.load();
 
@@ -123,6 +132,18 @@ public class EdgeRetryer implements EdgeRetryService {
   protected EdgeRetryer(int serverReadTimeoutMs, int serverDisconnectRetryMs, int serverByeReconnectMs,
                         int backoffMultiplier, int maximumBackoffTimeMs, int serverConnectTimeoutMs,
                         int byeBackoffMs, @Nullable Double backoffGrowth, int initialRetryDelayMs) {
+    this(serverReadTimeoutMs, serverDisconnectRetryMs, serverByeReconnectMs, backoffMultiplier, maximumBackoffTimeMs,
+      serverConnectTimeoutMs, byeBackoffMs, backoffGrowth, initialRetryDelayMs,
+      (int) Math.min(Integer.MAX_VALUE, (long) initialRetryDelayMs * SERVER_ERROR_BACKOFF_FACTOR));
+  }
+
+  /**
+   * @param serverErrorRetryDelayMs - how long to wait before reconnecting after a first 5xx (or 1xx or 3xx)
+   */
+  protected EdgeRetryer(int serverReadTimeoutMs, int serverDisconnectRetryMs, int serverByeReconnectMs,
+                        int backoffMultiplier, int maximumBackoffTimeMs, int serverConnectTimeoutMs,
+                        int byeBackoffMs, @Nullable Double backoffGrowth, int initialRetryDelayMs,
+                        int serverErrorRetryDelayMs) {
     this.backoffGrowth = backoffGrowth;
     this.serverConnectTimeoutMs = serverConnectTimeoutMs;
     this.serverReadTimeoutMs = serverReadTimeoutMs;
@@ -134,6 +155,7 @@ public class EdgeRetryer implements EdgeRetryService {
     this.maximumBackoffTimeMs = maximumBackoffTimeMs;
 
     this.connectionFailureBackoffTimeMs = initialRetryDelayMs;
+    this.serverErrorBackoffTimeMs = serverErrorRetryDelayMs;
 
     executorService = makeExecutorService();
   }
@@ -180,6 +202,8 @@ public class EdgeRetryer implements EdgeRetryService {
         reconnectAfter(reConnector, () -> backoff(serverReadTimeoutMs, true));
       } else if (state == EdgeConnectionState.CONNECTION_FAILURE) {
         reconnectAfter(reConnector, () -> backoff(connectionFailureBackoffTimeMs, true));
+      } else if (state == EdgeConnectionState.SERVER_ERROR) {
+        reconnectAfter(reConnector, () -> backoff(serverErrorBackoffTimeMs, true));
       }
     }
   }
@@ -316,6 +340,13 @@ public class EdgeRetryer implements EdgeRetryService {
     return connectionFailureBackoffTimeMs;
   }
 
+  /**
+   * @return how long we wait before reconnecting after a first 5xx (or 1xx or 3xx)
+   */
+  public int getServerErrorRetryDelayMs() {
+    return serverErrorBackoffTimeMs;
+  }
+
   @Override
   public int getServerDisconnectRetryMs() {
     return serverDisconnectRetryMs;
@@ -439,6 +470,7 @@ public class EdgeRetryer implements EdgeRetryService {
     private int maximumBackoffTimeMs;
     private int serverConnectTimeoutMs;
     @Nullable private Integer initialRetryDelayMs;
+    @Nullable private Integer serverErrorRetryDelayMs;
     @Nullable private Double backoffGrowth;
 
     private EdgeRetryerClientType clientType = EdgeRetryerClientType.NONE;
@@ -470,7 +502,7 @@ public class EdgeRetryer implements EdgeRetryService {
         "30000");
 
       final Duration initial = FeatureHubEnvironment.durationOrWarn(FeatureHubEnvironment.SSE_INITIAL_RETRY_DELAY);
-      initialRetryDelayMs = initial == null ? null : (int) initial.toMillis();
+      initialRetryDelayMs = initial == null ? null : FeatureHubEnvironment.intMillis(initial);
       backoffGrowth = FeatureHubEnvironment.backoffMultiplier();
     }
 
@@ -480,7 +512,8 @@ public class EdgeRetryer implements EdgeRetryService {
 
     private int envOr(@NotNull String variable, @NotNull String legacyName, @NotNull String defaultVal) {
       final Duration duration = FeatureHubEnvironment.durationOrWarn(variable);
-      return duration == null ? propertyOrEnv(legacyName, defaultVal) : (int) duration.toMillis();
+      return duration == null ? propertyOrEnv(legacyName, defaultVal) :
+        FeatureHubEnvironment.intMillis(duration);
     }
 
     public static EdgeRetryerBuilder anEdgeRetrier() {
@@ -498,6 +531,15 @@ public class EdgeRetryer implements EdgeRetryService {
      */
     public EdgeRetryerBuilder withInitialRetryDelayMs(int initialRetryDelayMs) {
       this.initialRetryDelayMs = initialRetryDelayMs;
+      return this;
+    }
+
+    /**
+     * How long to wait before reconnecting after a first failure in which Edge did answer, but with a status that may
+     * go away (a 5xx, say). Defaults to 3 times the wait after any other failure.
+     */
+    public EdgeRetryerBuilder withServerErrorRetryDelayMs(int serverErrorRetryDelayMs) {
+      this.serverErrorRetryDelayMs = serverErrorRetryDelayMs;
       return this;
     }
 
@@ -577,9 +619,12 @@ public class EdgeRetryer implements EdgeRetryService {
           "Use more than 5 minutes.", serverSseReadTimeoutMs);
       }
 
+      final int initial = initialRetryDelayMs == null ? serverConnectTimeoutMs : initialRetryDelayMs;
+
       return new EdgeRetryer(clientType == EdgeRetryerClientType.SSE ? serverSseReadTimeoutMs : serverRestReadTimeoutMs,
         serverDisconnectRetryMs, serverByeReconnectMs, backoffMultiplier, maximumBackoffTimeMs, serverConnectTimeoutMs,
-        byeBackoffMs, backoffGrowth, initialRetryDelayMs == null ? serverConnectTimeoutMs : initialRetryDelayMs);
+        byeBackoffMs, backoffGrowth, initial, serverErrorRetryDelayMs != null ? serverErrorRetryDelayMs :
+        (int) Math.min(Integer.MAX_VALUE, (long) initial * SERVER_ERROR_BACKOFF_FACTOR));
     }
   }
 }

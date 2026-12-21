@@ -104,7 +104,8 @@ FeatureHub SDK reads:
 to 5 minutes before it says `bye`, so a value of 5 minutes or less is warned about.
 
 |`FEATUREHUB_SSE_INITIAL_RETRY_DELAY`
-|The wait before the first reconnect after a failed stream.
+|The wait before the first reconnect after a failed stream (by default the connect timeout). After a 5xx it is 3 times
+this, so an Edge that is failing is not hammered.
 
 |`FEATUREHUB_SSE_MAX_RETRY_DELAY`
 |The longest wait between reconnects (default 30s).
@@ -435,7 +436,7 @@ key does not exist in this environment — log a warning and check the key name.
 
 ==== Reacting to feature changes with `FeatureListener`
 
-Register a `FeatureListener` on any `FeatureState` to be notified when its value changes:
+Register a `FeatureListener` on any `FeatureState` to be notified when its value or its lock changes:
 
 [source,java]
 ----
@@ -658,9 +659,14 @@ starts again.
 
 |`CONNECTION_FAILURE`
 |SSE + REST
-|Any failure that may go away (e.g. unknown host, refused connection, a 5xx, a stream that was short or lost without
+|Any failure that may go away (e.g. unknown host, refused connection, a stream that was short or lost without
 a `bye`). Retried with exponential backoff. The repository's readiness is left as it is, so it stays `NotReady`
 until features arrive rather than becoming `Failed`.
+
+|`SERVER_ERROR`
+|SSE only
+|Edge answered with a 5xx (or a 1xx or 3xx). As for `CONNECTION_FAILURE`, but the wait is 3 times as long
+(`withServerErrorRetryDelayMs` on the `EdgeRetryer` builder changes it).
 
 |`API_KEY_NOT_FOUND`
 |SSE + REST

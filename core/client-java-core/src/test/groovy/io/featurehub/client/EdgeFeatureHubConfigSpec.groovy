@@ -439,4 +439,35 @@ class EdgeFeatureHubConfigSpec extends Specification {
     then:
       thrown(RuntimeException)
   }
+
+  def "an empty edge url or api key counts as not given"() {
+    when:
+      new EdgeFeatureHubConfig(url, keys)
+    then:
+      thrown(FeatureHubValidationException)
+    where:
+      url                | keys
+      ''                 | ['ling/orm*1']
+      '  '               | ['ling/orm*1']
+      null               | ['ling/orm*1']
+      'http://localhost' | ['']
+      'http://localhost' | [' ']
+      'http://localhost' | ['ling/orm*1', '']
+  }
+
+  def "the environment id comes from the api key #apiKey, or is the placeholder"() {
+    expect:
+      new EdgeFeatureHubConfig('http://localhost', apiKey).environmentId == UUID.fromString(id)
+    where:
+      apiKey                                                  | id
+      'default/8f1b1f4e-1111-4222-8333-0123456789ab/key*ling' | '8f1b1f4e-1111-4222-8333-0123456789ab'
+      '8f1b1f4e-1111-4222-8333-0123456789ab/key'              | '8f1b1f4e-1111-4222-8333-0123456789ab'
+      'nonsense'                                              | '3ea0f571-c153-48bf-9543-df76c6f9ca50'
+      'default/kwong/key'                                     | '3ea0f571-c153-48bf-9543-df76c6f9ca50'
+  }
+
+  def "a config with no api key has the placeholder environment id"() {
+    expect:
+      new EdgeFeatureHubConfig().environmentId == EdgeFeatureHubConfig.NO_API_KEY_ENVIRONMENT_ID
+  }
 }

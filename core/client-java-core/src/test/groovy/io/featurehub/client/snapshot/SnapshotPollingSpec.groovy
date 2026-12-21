@@ -4,6 +4,7 @@ import io.featurehub.client.InternalFeatureRepository
 import io.featurehub.client.Readiness
 import io.featurehub.javascript.Jackson2ObjectMapper
 import io.featurehub.sse.model.SSEResultState
+import io.featurehub.client.FeatureStateUtils
 import spock.lang.Specification
 
 import java.time.Duration
@@ -168,5 +169,33 @@ class SnapshotPollingSpec extends Specification {
     then:
       !p.needsContextChange('userkey=ling')
       p.needsContextChange('userkey=orm')
+  }
+
+  def "a value holding a comma is sent as one value when the attributes are given"() {
+    given:
+      def p = polling(true, 'https://my.app/features')
+      def attributes = [shop: ['Abu Chicken Kwong, Isaan'], tags: ['tofu', null, 'uni'], none: []]
+      def header = FeatureStateUtils.generateXFeatureHubHeaderFromMap(attributes)
+    when:
+      p.contextAttributes(attributes)
+      p.contextChange(header)
+    then:
+      p.request().url == 'https://my.app/features?shop=Abu%20Chicken%20Kwong%2C%20Isaan&tags=tofu&tags=uni'
+    when: "a context the attributes are not those of"
+      p.contextChange('userkey=orm')
+    then:
+      p.request().url == 'https://my.app/features?userkey=orm'
+  }
+
+  def "going back to a context whose features were held fetches them again, a 304 would leave the repository Stale"() {
+    given:
+      def p = polling(true, 'https://my.app/features')
+      p.contextChange('userkey=ling')
+      p.response(p.request(), 200, '"ling"', body)
+    when:
+      p.contextChange('userkey=orm')
+      p.contextChange('userkey=ling')
+    then:
+      !p.request().headers.containsKey('If-None-Match')
   }
 }

@@ -227,4 +227,18 @@ class LocalYamlFeatureStoreSpec extends YamlSpecBase {
       interceptor?.close()
       config?.close()
   }
+
+  def "a number no feature can hold (#yaml) has no value, and the other features still load"() {
+    given:
+      def f = yamlWith('nan.yaml', "flagValues:\n  always-wonder: $yaml\n  chago: 42\n")
+    when:
+      new LocalYamlFeatureStore(config, f.absolutePath)
+    then:
+      1 * internalRepo.updateFeatures({ List<FeatureState> fs ->
+        fs*.key == ['always-wonder', 'chago'] && fs*.type == [FeatureValueType.NUMBER] * 2 &&
+          fs[0].value == null && fs[1].value == 42
+      }, LocalYamlFeatureStore.SOURCE)
+    where:
+      yaml << ['.nan', '.inf', '-.inf']
+  }
 }

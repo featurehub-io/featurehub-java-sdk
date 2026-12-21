@@ -24,6 +24,10 @@ public enum EdgeConnectionState {
   // [SSE + GET] we never received a response after we did actually connect, we should backoff
   SERVER_WAS_DISCONNECTED, // we got a disconnect before we received a "bye"
 
+  // [SSE Only] Edge (or something in front of it) answered with a status that may go away: a 5xx, 1xx or 3xx. It is up
+  // but failing, so we back off for longer than when we can't reach it
+  SERVER_ERROR,
+
   CONNECTION_FAILURE, // e.g. java.net.ConnectionException - such as the host not existing or not being able to be connected to at all
 
   SUCCESS,

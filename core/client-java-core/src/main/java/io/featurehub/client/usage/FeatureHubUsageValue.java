@@ -75,7 +75,8 @@ public class FeatureHubUsageValue {
 
   public FeatureHubUsageValue(@NotNull EvaluatedFeature value) {
     FeatureState featureState = Objects.requireNonNull(value.getFeatureState());
-    this.id = featureState.getId().toString();
+    // a feature that didn't come from FeatureHub may have no id
+    this.id = featureState.getId() == null ? "" : featureState.getId().toString();
     this.key = featureState.getKey();
     this.rawValue = value.getValue();
     this.type = Objects.requireNonNull(featureState.getType());

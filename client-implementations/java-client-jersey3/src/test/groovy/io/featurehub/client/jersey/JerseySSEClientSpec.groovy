@@ -495,7 +495,8 @@ class JerseySSEClientSpec extends Specification {
       def future = client.contextChange("userkey=fred", "1")
       submitted[0].run()
     then:
-      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
+      1 * retryer.edgeResult(failure instanceof WebApplicationException ?
+        io.featurehub.client.edge.EdgeConnectionState.SERVER_ERROR : io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
       future.get() == Readiness.NotReady
       client.config.repository.readiness == Readiness.NotReady
     where:
@@ -535,7 +536,8 @@ class JerseySSEClientSpec extends Specification {
       client.contextChange("userkey=fred", "1")
       submitted[0].run()
     then:
-      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
+      1 * retryer.edgeResult(failure instanceof WebApplicationException ?
+        io.featurehub.client.edge.EdgeConnectionState.SERVER_ERROR : io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
       0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_READ_TIMEOUT, client)
     where:
       failure << [

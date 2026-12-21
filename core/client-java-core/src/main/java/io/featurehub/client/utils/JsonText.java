@@ -33,6 +33,11 @@ public final class JsonText {
       return array.toString();
     }
 
+    if (value instanceof Double && !Double.isFinite((Double) value) ||
+        value instanceof Float && !Float.isFinite((Float) value)) {
+      return "null"; // JSON has no NaN or Infinity, this is what JavaScript writes
+    }
+
     return simple(mapper, value);
   }
 

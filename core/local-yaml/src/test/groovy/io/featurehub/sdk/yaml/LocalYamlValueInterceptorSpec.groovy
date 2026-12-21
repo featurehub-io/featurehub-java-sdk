@@ -1,5 +1,8 @@
 package io.featurehub.sdk.yaml
 
+import io.featurehub.javascript.Jackson2ObjectMapper
+import io.featurehub.client.utils.JsonText
+import io.featurehub.client.utils.Conversion
 import io.featurehub.client.ExtendedFeatureValueInterceptor
 import io.featurehub.sse.model.FeatureState
 import io.featurehub.sse.model.FeatureValueType
@@ -341,4 +344,11 @@ class LocalYamlValueInterceptorSpec extends YamlSpecBase {
       noExceptionThrown()
   }
 
+  def "a number no feature can hold is no value, and null in JSON"() {
+    expect:
+      Conversion.toTypedValue(FeatureValueType.NUMBER, value, 'always-wonder', internalRepo) == null
+      JsonText.write(new Jackson2ObjectMapper(), [chago: value]) == '{"chago":null}'
+    where:
+      value << [Double.NaN, Double.POSITIVE_INFINITY, Float.NaN]
+  }
 }

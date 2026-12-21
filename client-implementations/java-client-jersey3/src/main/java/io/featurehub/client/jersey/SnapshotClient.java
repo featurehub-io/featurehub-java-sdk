@@ -17,6 +17,8 @@ import org.jetbrains.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 
@@ -88,6 +90,16 @@ public class SnapshotClient implements EdgeService {
   @Override
   public boolean needsContextChange(@Nullable String newHeader, @NotNull String contextSha) {
     return polling.needsContextChange(newHeader);
+  }
+
+  @Override
+  public void contextChanging(@Nullable String newHeader, @NotNull String contextSha) {
+    polling.contextChange(newHeader);
+  }
+
+  @Override
+  public void contextAttributes(@NotNull Map<String, List<String>> attributes) {
+    polling.contextAttributes(attributes);
   }
 
   @Override

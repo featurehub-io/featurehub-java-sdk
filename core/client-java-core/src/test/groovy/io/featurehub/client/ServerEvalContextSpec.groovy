@@ -24,6 +24,7 @@ class ServerEvalContextSpec extends Specification {
       scc.clear().build().get()
     then: ""
       2 * repo.contextChanging()
+      3 * edge.contextAttributes(_)
       _ * repo.isConnectionFailed() >> false
       _ * repo.isEnvironmentStale() >> false
       2 * edge.contextChange(null, '0') >> {

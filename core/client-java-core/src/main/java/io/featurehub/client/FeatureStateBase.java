@@ -83,7 +83,12 @@ public class FeatureStateBase<K> implements FeatureState<K> {
   }
 
   public String getId() {
-    return (feature.fs == null) ? "" : feature.fs.getId().toString();
+    return idOf(feature.fs);
+  }
+
+  // a feature that didn't come from FeatureHub may have no id
+  private static String idOf(@Nullable io.featurehub.sse.model.FeatureState fs) {
+    return fs == null || fs.getId() == null ? "" : fs.getId().toString();
   }
 
   @Nullable
@@ -182,7 +187,7 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     if (context != null && fs.getStrategies() != null && !fs.getStrategies().isEmpty()) {
       final Applied applied =
         repository.applyFeature(
-          fs.getStrategies(), feature.key, fs.getId().toString(), context);
+          fs.getStrategies(), feature.key, idOf(fs), context);
 
       log.trace("feature is {}", applied);
       if (applied.isMatched()) {
@@ -285,9 +290,10 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     feature.key = featureState.getKey();
 
     Object oldValue = feature.fs == null ? null : feature.fs.getValue();
+    boolean wasLocked = isLocked();
     feature.fs = featureState;
     Object value = convertToRespectiveType(featureState);
-    if (FeatureStateUtils.changed(oldValue, value)) {
+    if (FeatureStateUtils.changed(oldValue, value) || wasLocked != isLocked()) {
       notifyListeners();
     }
     return this;

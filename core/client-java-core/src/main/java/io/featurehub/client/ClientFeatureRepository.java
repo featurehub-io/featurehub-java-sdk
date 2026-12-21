@@ -521,11 +521,13 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       @NotNull io.featurehub.sse.model.FeatureState readValue, @NotNull String source) {
     log.trace("received delete feature {} from {}", readValue.getKey(), source);
 
-    if (readValue.getKey() == null) {
+    // only one of them is needed
+    if (readValue.getKey() == null && readValue.getId() == null) {
       return;
     }
 
-    final FeatureStateBase<?> holder = features.get(readValue.getKey());
+    final FeatureStateBase<?> holder = readValue.getKey() == null ? featuresById.get(readValue.getId()) :
+      features.get(readValue.getKey());
 
     if (holder != null) {
       removeFeature(holder, holder.feature.fs);

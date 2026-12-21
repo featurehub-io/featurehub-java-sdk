@@ -49,6 +49,7 @@ public class ServerEvalFeatureContext extends BaseClientContext {
       }
     }
 
+    edgeService.contextAttributes(attributes);
     Future<?> change = edgeService.contextChange(newHeader, FeatureStateUtils.contextSha(newHeader));
 
     xHeader = newHeader;

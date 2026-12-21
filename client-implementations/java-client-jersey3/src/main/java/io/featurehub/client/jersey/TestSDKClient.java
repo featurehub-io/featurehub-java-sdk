@@ -1,6 +1,7 @@
 package io.featurehub.client.jersey;
 
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.FeatureUpdateResult;
 import io.featurehub.client.TestApi;
 import io.featurehub.client.edge.FeatureUpdates;
@@ -39,8 +40,8 @@ public class TestSDKClient implements TestApi {
     this.config = config;
     this.mapper = config.getInternalRepository().getJsonObjectMapper();
     this.client = ClientBuilder.newBuilder()
-      .property(ClientProperties.CONNECT_TIMEOUT, (int) timeout.toMillis())
-      .property(ClientProperties.READ_TIMEOUT, (int) timeout.toMillis())
+      .property(ClientProperties.CONNECT_TIMEOUT, FeatureHubEnvironment.intMillis(timeout))
+      .property(ClientProperties.READ_TIMEOUT, FeatureHubEnvironment.intMillis(timeout))
       .build();
     this.featureService = new FeatureServiceImpl(client);
   }

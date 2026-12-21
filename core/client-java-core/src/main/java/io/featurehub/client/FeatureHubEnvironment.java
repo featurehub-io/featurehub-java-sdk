@@ -146,7 +146,14 @@ public final class FeatureHubEnvironment {
    */
   public static int pollingRequestTimeoutMs(@NotNull Duration defaultTimeout) {
     final Duration timeout = durationOrWarn(POLLING_REQ_TIMEOUT);
-    return (int) Math.min(Integer.MAX_VALUE, (timeout == null ? defaultTimeout : timeout).toMillis());
+    return intMillis(timeout == null ? defaultTimeout : timeout);
+  }
+
+  /**
+   * @return the duration in milliseconds, or the longest an int can hold (24 days) if it is longer
+   */
+  public static int intMillis(@NotNull Duration duration) {
+    return (int) Math.min(Integer.MAX_VALUE, duration.toMillis());
   }
 
   /**

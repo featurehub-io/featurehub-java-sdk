@@ -1,5 +1,6 @@
 package io.featurehub.client
 
+import java.util.concurrent.atomic.AtomicInteger
 import spock.lang.Specification
 
 import java.util.concurrent.CompletableFuture
@@ -186,5 +187,126 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     then:
       1 * inner.currentInterval() >> 30L
       result == 30L
+  }
+
+  // ---------------------------------------------------------------------------
+  // one request at a time (featurehub-protocol.yaml polling_transport.serialisation)
+  // ---------------------------------------------------------------------------
+
+  private static class Requests {
+    final List<String> made = Collections.synchronizedList([])
+    final AtomicInteger inFlight = new AtomicInteger()
+    final AtomicInteger most = new AtomicInteger()
+    final CountDownLatch firstStarted = new CountDownLatch(1)
+    final CountDownLatch release = new CountDownLatch(1)
+
+    CompletableFuture<Readiness> make(String what) {
+      made << what
+      most.accumulateAndGet(inFlight.incrementAndGet(), Math.&max)
+      firstStarted.countDown()
+      release.await(5, TimeUnit.SECONDS)
+      inFlight.decrementAndGet()
+      return CompletableFuture.completedFuture(Readiness.Ready)
+    }
+  }
+
+  private Requests recorded() {
+    final requests = new Requests()
+    inner.isStopped() >> false
+    inner.poll() >> { requests.make('poll') }
+    inner.contextChange(_, _) >> { String header, String sha -> requests.make(header) }
+    return requests
+  }
+
+  def "a context change waits for the poll in flight, and is then requested"() {
+    given:
+      def requests = recorded()
+      def told = Collections.synchronizedList([])
+      inner.needsContextChange(_, _) >> true
+      inner.contextChanging(_, _) >> { String header, String sha -> told << header }
+    when:
+      def poll = service.poll()
+      requests.firstStarted.await(5, TimeUnit.SECONDS)
+      def change = service.contextChange('userkey=ling', 'sha-ling')
+    then: "the client is told at once, so it ignores the answer to the poll"
+      told == ['userkey=ling']
+      requests.made == ['poll']
+      !change.done
+    when:
+      requests.release.countDown()
+      poll.get(5, TimeUnit.SECONDS)
+      change.get(5, TimeUnit.SECONDS)
+    then:
+      requests.made == ['poll', 'userkey=ling']
+      requests.most.get() == 1
+  }
+
+  def "only the last of several context changes made during a poll is requested, and all of them wait for it"() {
+    given:
+      def requests = recorded()
+      inner.needsContextChange(_, _) >> true
+    when:
+      service.poll()
+      requests.firstStarted.await(5, TimeUnit.SECONDS)
+      def changes = ['ling', 'orm', 'fiona'].collect { service.contextChange("userkey=$it", "sha-$it") }
+      requests.release.countDown()
+      changes*.get(5, TimeUnit.SECONDS)
+    then:
+      requests.made == ['poll', 'userkey=fiona']
+      requests.most.get() == 1
+  }
+
+  def "a context change is requested even when everyone waiting for it holds every other thread"() {
+    given: "one thread, and a task on it that waits, as ServerEvalFeatureContext.build() has"
+      def requests = recorded()
+      inner.needsContextChange(_, _) >> true
+    when:
+      service.poll()
+      requests.firstStarted.await(5, TimeUnit.SECONDS)
+      def change = service.contextChange('userkey=ling', 'sha-ling')
+      def waiter = executor.submit({ change.get(5, TimeUnit.SECONDS) } as java.util.concurrent.Callable)
+      requests.release.countDown()
+    then:
+      waiter.get(5, TimeUnit.SECONDS) == Readiness.Ready
+  }
+
+  def "a context change is not requested if the answer in flight stopped polling, and nobody is left waiting"() {
+    given:
+      def started = new CountDownLatch(1)
+      def release = new CountDownLatch(1)
+      def stopped = false
+      inner.isStopped() >> { stopped }
+      inner.needsContextChange(_, _) >> true
+      inner.poll() >> {
+        started.countDown()
+        release.await(5, TimeUnit.SECONDS)
+        stopped = true
+        CompletableFuture.completedFuture(Readiness.Ready)
+      }
+    when:
+      service.poll()
+      started.await(5, TimeUnit.SECONDS)
+      def change = service.contextChange('userkey=ling', 'sha-ling')
+      release.countDown()
+      change.get(5, TimeUnit.SECONDS)
+    then:
+      0 * inner.contextChange(_, _)
+  }
+
+  def "going back to the context already held withdraws the change that was waiting"() {
+    given:
+      def requests = recorded()
+      inner.needsContextChange('userkey=ling', _) >> false
+      inner.needsContextChange('userkey=orm', _) >> true
+    when:
+      def poll = service.poll()
+      requests.firstStarted.await(5, TimeUnit.SECONDS)
+      def change = service.contextChange('userkey=orm', 'sha-orm')
+      service.contextChange('userkey=ling', 'sha-ling')
+      requests.release.countDown()
+      poll.get(5, TimeUnit.SECONDS)
+      change.get(5, TimeUnit.SECONDS)
+    then:
+      requests.made == ['poll']
   }
 }

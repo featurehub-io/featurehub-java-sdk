@@ -22,6 +22,14 @@ public final class EdgeStatus {
   }
 
   /**
+   * @return true if Edge answered with a status that may go away: a 5xx, or a 1xx or 3xx, which isn't a valid answer.
+   * Not a 2xx (that failed for another reason), nor 0 (there was no answer).
+   */
+  public static boolean isRetriedStatus(int status) {
+    return status >= 100 && !requestsArePointless(status) && status / 100 != 2;
+  }
+
+  /**
    * @return true if the status means the api key doesn't exist
    */
   public static boolean isApiKeyNotFound(int status) {

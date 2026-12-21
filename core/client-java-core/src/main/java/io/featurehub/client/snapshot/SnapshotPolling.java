@@ -1,5 +1,6 @@
 package io.featurehub.client.snapshot;
 
+import io.featurehub.client.FeatureStateUtils;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.sse.model.SSEResultState;
 import org.jetbrains.annotations.NotNull;
@@ -18,8 +19,10 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * The rules of the snapshot client (feature-snapshot-protocol.yaml client), which fetches features from your own
@@ -43,6 +46,9 @@ public class SnapshotPolling {
   @Nullable private String header;
   @Nullable private String etag;
   @Nullable private String etagUrl;
+  // the attributes of the context we are about to be given, and the header they make
+  private Map<String, List<String>> nextAttributes = Collections.emptyMap();
+  @Nullable private String nextHeader;
   // the current context has been asked for, whether or not it was answered
   private boolean requested;
   private boolean stopped;
@@ -103,6 +109,35 @@ public class SnapshotPolling {
   }
 
   /**
+   * The attributes of the context about to be given to {@link #contextChange}: its header can't tell a value holding
+   * a "," from two values, and these can.
+   */
+  public void contextAttributes(@NotNull Map<String, List<String>> attributes) {
+    final Map<String, List<String>> next = new LinkedHashMap<>();
+    attributes.forEach((name, values) -> {
+      if (values != null) {
+        next.put(name, values.stream().filter(Objects::nonNull).collect(Collectors.toList()));
+      }
+    });
+
+    synchronized (lock) {
+      nextAttributes = next;
+      nextHeader = FeatureStateUtils.generateXFeatureHubHeaderFromMap(next);
+    }
+  }
+
+  // in the header's order, so the same context always has the same URL
+  private Map<String, List<String>> attributesOf(@Nullable String header) {
+    final Map<String, List<String>> attributes = attributes(header);
+
+    if (header != null && header.equals(nextHeader)) {
+      attributes.replaceAll((name, values) -> nextAttributes.getOrDefault(name, values));
+    }
+
+    return attributes;
+  }
+
+  /**
    * The context changed: with sendContext, later requests carry it as query parameters.
    *
    * @param header the context's x-featurehub header (null for none)
@@ -111,7 +146,7 @@ public class SnapshotPolling {
   public boolean contextChange(@Nullable String header) {
     synchronized (lock) {
       this.header = header;
-      final String next = sendContext ? url(baseUrl, attributes(header)) : baseUrl;
+      final String next = sendContext ? url(baseUrl, attributesOf(header)) : baseUrl;
 
       if (next.equals(url)) {
         return false;
@@ -119,6 +154,9 @@ public class SnapshotPolling {
 
       url = next;
       generation++;
+      // coming back to the old context later has to fetch its features again, a 304 would leave the repository Stale
+      etag = null;
+      etagUrl = null;
       requested = false;
       return true;
     }
@@ -197,7 +235,8 @@ public class SnapshotPolling {
 
   /**
    * The attributes of an x-featurehub header ("key=v1%2Cv2,..."): each key and its values decoded, the values split
-   * on ",". A value that itself holds a "," can't be told apart from two values in the header, and is split.
+   * on ",". A value that itself holds a "," can't be told apart from two values in the header, and is split unless
+   * {@link #contextAttributes} gave the values.
    */
   static @NotNull Map<String, List<String>> attributes(@Nullable String header) {
     final Map<String, List<String>> attributes = new LinkedHashMap<>();

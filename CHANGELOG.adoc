@@ -43,6 +43,11 @@ Changed behaviour:
   repository's threads. A repository given to `setRepository` is left for you to close.
 - `waitForReady` returns true when the connection has stopped for good but the features arrived (`Stale`), and false at
   once when it failed without any. Health checks should accept `Stale` as well as `Ready`.
+- an empty edge URL or API key is a `FeatureHubValidationException`. A key with no environment id in it is accepted, for
+  Edge to reject, and it and a config with no API key have the environment id every SDK uses for them.
+- a stream waits 3 times as long to reconnect after a 5xx as after a network error. It is reported to the
+  `EdgeRetryService` as the new `EdgeConnectionState.SERVER_ERROR`, which your own implementation must handle.
+- a `FeatureListener` is also told when the feature's lock changes.
 
 Also:
 
@@ -54,6 +59,14 @@ Also:
 - empty strings, lists and objects are kept in JSON features read from YAML or set through the Test API.
 - a feature with no `environmentId`, which a features URL may serve, can be read. Reading it threw a
   `NullPointerException`.
+- polling makes one request at a time: a server evaluated context that changes during a poll is asked for once that has
+  finished, and only the last of several changes is.
+- going back to an earlier context with a features URL fetches its features. A `304` could leave readiness `Stale`.
+- a context value holding a comma is sent to a features URL as one value, rather than split into two.
+- a features URL can serve features whose ids are not UUIDs, as other SDKs' local YAML features are.
+- a feature with no `id` can be read, and a delete need only have the feature's `id`.
+- `.nan` and `.inf` in a YAML file are no value, rather than stopping every feature in it from loading.
+- a timeout or retry delay of more than 24 days is 24 days, rather than a negative number.
 - an invalid feature (no key, version or type) no longer stops snapshots being made.
 - a polling mode chosen again after `closeEdge()` is used. It polled once and stopped.
 - closing an OKHttp `SnapshotClient` no longer shuts down an `OkHttpClient` you gave it.

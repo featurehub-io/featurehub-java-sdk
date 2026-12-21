@@ -170,15 +170,15 @@ class SSEClientSpec extends Specification {
     when:
       esListener.onFailure(mockEventSource, failure, status ? response(status) : null)
     then:
-      1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
+      1 * retry.edgeResult(state, client)
       0 * retry.edgeResult(EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
     where:
-      failure                                      | status
-      new UnknownHostException("does-not-exist")   | 0
-      null                                         | 503
-      new IOException("unexpected end of stream")  | 0
-      null                                         | 302
-      null                                         | 200 // a 200 that isn't text/event-stream
+      failure                                      | status | state
+      new UnknownHostException("does-not-exist")   | 0      | EdgeConnectionState.CONNECTION_FAILURE
+      null                                         | 503    | EdgeConnectionState.SERVER_ERROR
+      new IOException("unexpected end of stream")  | 0      | EdgeConnectionState.CONNECTION_FAILURE
+      null                                         | 302    | EdgeConnectionState.SERVER_ERROR
+      null                                         | 200    | EdgeConnectionState.CONNECTION_FAILURE // a 200 that isn't text/event-stream
   }
 
   def "a failure we will retry doesn't mark us as failed, even if we never had features"() {

@@ -11,11 +11,13 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import io.featurehub.client.Readiness
 import spock.lang.Specification
 
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** When requests are made, whole configs over HTTP: building contexts must not add to the polls. */
 class PollingRequestsSpec extends Specification {
@@ -134,5 +136,39 @@ class PollingRequestsSpec extends Specification {
         .id(UUID.randomUUID()).key('ling').type(FeatureValueType.BOOLEAN), true))
     then:
       usage.environmentId == EdgeFeatureHubConfig.NO_API_KEY_ENVIRONMENT_ID
+  }
+
+  def "a server evaluated context changed during a poll is asked for once that is answered, and ends with its own features"() {
+    given: "Edge evaluates kwong-pastry as the user's key, and is slow"
+      def inFlight = new AtomicInteger()
+      def most = new AtomicInteger()
+      server.dispatcher = new Dispatcher() {
+        @Override
+        MockResponse dispatch(RecordedRequest request) {
+          most.accumulateAndGet(inFlight.incrementAndGet(), Math.&max)
+          requests << request
+          Thread.sleep(150)
+          inFlight.decrementAndGet()
+          new MockResponse().setBody('[{"id":"a1b2c3d4-0000-4000-8000-000000000001","features":[{"id":"a1b2c3d4-0000-4000-8000-000000000002",' +
+            '"key":"kwong-pastry","version":1,"type":"STRING","value":"' + request.getHeader('x-featurehub') + '"}]}]')
+        }
+      }
+      config = new EdgeFeatureHubConfig(server.url('/').toString(), 'default/a1b2c3d4-0000-4000-8000-000000000001/lingorm')
+      config.restActive(30)
+      def ctx = config.newContext()
+      def readiness = new CopyOnWriteArrayList()
+    when:
+      def builds = ['ling', 'orm', 'fiona', 'tofu', 'uni'].collect { user ->
+        def build = ctx.userKey(user).build()
+        Thread.sleep(20)
+        build
+      }
+      config.addReadinessListener { readiness << [it, ctx.feature('kwong-pastry').string] }
+      builds*.get(5, TimeUnit.SECONDS)
+    then:
+      requests*.getHeader('x-featurehub') == ['userkey=ling', 'userkey=uni']
+      most.get() == 1
+      ctx.feature('kwong-pastry').string == 'userkey=uni'
+      !readiness.any { it[0] == Readiness.Ready && it[1] != 'userkey=uni' }
   }
 }

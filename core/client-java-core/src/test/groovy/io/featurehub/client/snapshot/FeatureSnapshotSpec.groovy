@@ -85,4 +85,19 @@ class FeatureSnapshotSpec extends Specification {
       !json.contains('"value"')
       FeatureSnapshot.decode(mapper, json).features[0].value == null
   }
+
+  def "ids that are not UUIDs, as another SDK's local features have, are replaced with the same UUID each time"() {
+    given:
+      def json = '[{"id":"fe6e9d24","key":"always-wonder","version":0,"type":"NUMBER","value":42,"environmentId":"a1b2c3"},' +
+        '{"id":"51a62218","key":"kwong-pastry","version":0,"type":"STRING","value":""},' + ling + ']'
+    when:
+      def first = FeatureSnapshot.decode(mapper, json).features
+      def second = FeatureSnapshot.decode(mapper, json).features
+    then:
+      first*.key == ['always-wonder', 'kwong-pastry', 'ling']
+      first[1].value == ''
+      first*.id == second*.id
+      first*.id.toSet().size() == 3
+      first[2].id == UUID.fromString('00000000-0000-4000-8000-00000000000a')
+  }
 }
