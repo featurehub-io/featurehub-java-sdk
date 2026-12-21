@@ -37,7 +37,8 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
         () -> {
           synchronized (edgeService) {
             busy = true;
-            postPollActivity();
+            // this replaces any poll that is scheduled, and schedules the next one when it finishes
+            prePollActivity();
           }
           try {
             return edgeService.contextChange(newHeader, contextSha).get();

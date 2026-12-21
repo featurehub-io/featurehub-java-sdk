@@ -11,6 +11,9 @@
 # the OKHttp client rather than Jersey's.
 FROM maven:3.9-eclipse-temurin-21 AS build
 
+# Maven Central now and then refuses or drops a download, so try again rather than fail the build
+ENV MAVEN_ARGS="-Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=2000"
+
 WORKDIR /src
 COPY . /src/
 

@@ -47,6 +47,13 @@
       <version>[2, 3)</version>
       <scope>test</scope>
     </dependency>
+
+    <dependency>
+      <groupId>io.featurehub.sdk.composites</groupId>
+      <artifactId>sdk-composite-logging</artifactId>
+      <version>[2, 3)</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>

@@ -38,9 +38,36 @@ jobs:
     steps:
       - run: echo "approved"
 
+  images:
+    name: e2e-images
+    # built once for every job below: six builds at a time each fetch every dependency, and one failed download fails a job
+    needs: approve
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Build the SDK, the todo servers and the Java todo-server tests
+        # the build stage holds the whole repository built, with the Java tests ready to run
+        run: |
+          docker build --target build -t java-sdk-build:e2e .
+          docker build --build-arg example=todo-java-jersey3 -t todo-server:e2e-jersey3 .
+          docker build --build-arg example=todo-java-jersey2 -t todo-server:e2e-jersey2 .
+          docker save java-sdk-build:e2e todo-server:e2e-jersey3 todo-server:e2e-jersey2 | zstd -T0 -q -o images.tar.zst
+          ls -lh images.tar.zst
+
+      - name: Keep the images for the test jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-images
+          path: images.tar.zst
+          compression-level: 0
+          retention-days: 1
+
   e2e:
     name: e2e ${{ matrix.server }} server, ${{ matrix.client }} client, ${{ matrix.mode }}
-    needs: approve
+    needs: images
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -55,7 +82,6 @@ jobs:
           - server: jersey2
             client: okhttp
     permissions:
-      contents: read
       packages: read # to pull the FeatureHub images from GHCR
     services:
       partyserver:
@@ -67,9 +93,6 @@ jobs:
       FEATUREHUB_BASE_URL: http://partyserver:8085
       FEATUREHUB_EDGE_URL: http://partyserver:8085
     steps:
-      - name: Check out code
-        uses: actions/checkout@v5
-
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -77,11 +100,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN }}
 
-      - name: Build the SDK, the todo server image and the Java todo-server tests
-        # the build stage holds the whole repository built, with the Java tests ready to run
+      - name: Fetch the images
+        uses: actions/download-artifact@v5
+        with:
+          name: e2e-images
+
+      - name: Load the images
         run: |
-          docker build --target build -t java-sdk-build:e2e .
-          docker build --build-arg example=todo-java-${{ matrix.server }} -t todo-server:e2e .
+          zstd -dc images.tar.zst | docker load
+          rm images.tar.zst
 
       - name: Wait for party-server to be ready
         run: |
@@ -145,7 +172,7 @@ jobs:
             -e FEATUREHUB_CLIENT=${{ matrix.client }} \
             --env-file adk-env/client.env \
             --env-file adk-env/mode.env \
-            todo-server:e2e
+            todo-server:e2e-${{ matrix.server }}
 
       - name: Wait for todo-server to be ready
         run: |
@@ -194,7 +221,7 @@ jobs:
             --env-file adk-env/mode.env \
             --name java-client \
             java-sdk-build:e2e \
-            sh -c "cd examples/todo-server-tests && mvn -B test -Dgroups='todo-api | featurehub-only'"
+            sh -c "cd examples/todo-server-tests && mvn -B -o test -Dgroups='todo-api | featurehub-only'"
 
       - name: Run the Java todo-server tests reading features from the todo server
         # this SDK's client polls the todo server's GET /features (EdgeFeatureHubConfig.forFeaturesUrl) instead of Edge,
@@ -210,7 +237,7 @@ jobs:
             --env-file adk-env/client.env \
             --name java-snapshot-client \
             java-sdk-build:e2e \
-            sh -c "cd examples/todo-server-tests && mvn -B test -Dgroups=todo-api"
+            sh -c "cd examples/todo-server-tests && mvn -B -o test -Dgroups=todo-api"
 
       - name: Print logs on failure
         if: failure()
