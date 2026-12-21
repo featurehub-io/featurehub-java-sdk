@@ -47,6 +47,14 @@ public interface EdgeService {
    */
   long currentInterval();
 
+  /**
+   * @return the current polling interval in milliseconds, which FeatureHub may change (its pollInterval). 0 for
+   * streaming, and for polling once.
+   */
+  default long currentIntervalMs() {
+    return currentInterval() * 1000;
+  }
+
   default boolean needsContextChange(String newHeader, String contextSha) {
     return false;
   }

@@ -32,7 +32,11 @@ public class ActivePollingDelegateEdgeService extends BasePollingDelegateEdgeSer
   protected void postPollActivity() {
     super.postPollActivity();
 
-    if (!edgeService.isStopped()) {
+    // featurehub-protocol.yaml polling_transport.active_polling: wait the full interval from when this poll finished,
+    // succeeded or not. An interval of 0 polls once and never again (interval.zero_polls_once).
+    final long interval = edgeService.currentIntervalMs();
+
+    if (!edgeService.isStopped() && interval > 0) {
       timer = newTimer(); // once its canceled, you can't reuse it
 
       try {
@@ -41,7 +45,7 @@ public class ActivePollingDelegateEdgeService extends BasePollingDelegateEdgeSer
           public void run() {
             poll();
           }
-        }, edgeService.currentInterval() * 1000);
+        }, interval);
       } catch (IllegalStateException e) {
         // timer was canceled concurrently (e.g. during close() or contextChange()) - not an error
         log.debug("Polling timer cancelled before scheduling, client is likely shutting down");

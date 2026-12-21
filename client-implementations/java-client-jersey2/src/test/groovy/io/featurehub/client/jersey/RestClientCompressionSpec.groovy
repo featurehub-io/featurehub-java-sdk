@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import io.featurehub.client.FeatureHubConfig
 import io.featurehub.client.InternalFeatureRepository
 import io.featurehub.client.edge.EdgeRetryService
+import io.featurehub.javascript.Jackson2ObjectMapper
 import io.featurehub.sse.model.FeatureEnvironmentCollection
 import io.featurehub.sse.model.FeatureState
 import io.featurehub.sse.model.FeatureValueType
@@ -24,6 +25,7 @@ class RestClientCompressionSpec extends Specification {
     harness = new RestTestHarness()
     harness.setUp()
     repo = Mock()
+    repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
     config = Mock()
     retryer = Mock()
     config.apiKeys() >> ["123"]

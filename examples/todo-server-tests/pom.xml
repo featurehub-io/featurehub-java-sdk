@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>io.featurehub.java</groupId>
+  <artifactId>todo-server-tests</artifactId>
+  <name>todo-server-tests</name>
+  <version>1.1-SNAPSHOT</version>
+  <description>
+    The FeatureHub todo-server tests (featurehub-sdk-docs specs/todo-server-tests.yaml), written with this SDK: they
+    change features through FeatureHub with the OKHttp feature updater, wait for this SDK's client to see each change,
+    then check a todo server (in any language) picked it up. They need a running FeatureHub and todo server, so they
+    are not part of the normal build: run them with
+
+      mvn test -Dgroups=todo-api          (the todo server's scenarios)
+      mvn test -Dgroups=featurehub-only   (the feature updater and locking, FeatureHub only)
+
+    with FEATUREHUB_EDGE_URL, FEATUREHUB_CLIENT_API_KEY and APP_SERVER_URL (default http://localhost:8099) set, and
+    optionally FEATUREHUB_CONNECT_INTERVAL (poll rather than stream) or FEATUREHUB_SNAPSHOT_URL (read the features
+    from the todo server's GET /features).
+  </description>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.featurehub.sdk</groupId>
+      <artifactId>java-client-okhttp</artifactId>
+      <version>[4, 5)</version>
+    </dependency>
+
+    <dependency>
+      <groupId>io.featurehub.sdk.composites</groupId>
+      <artifactId>composite-okhttp</artifactId>
+      <version>[1.1,2)</version>
+    </dependency>
+
+    <dependency>
+      <groupId>io.featurehub.sdk.common</groupId>
+      <artifactId>common-jacksonv2</artifactId>
+      <version>[2, 3]</version>
+    </dependency>
+
+    <dependency>
+      <groupId>io.featurehub.sdk.composites</groupId>
+      <artifactId>sdk-composite-test</artifactId>
+      <version>[2, 3)</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>io.repaint.maven</groupId>
+        <artifactId>tiles-maven-plugin</artifactId>
+        <version>2.32</version>
+        <extensions>true</extensions>
+        <configuration>
+          <filtering>false</filtering>
+          <tiles>
+            <tile>io.featurehub.sdk.tiles:tile-java11:[1.1,2)</tile>
+          </tiles>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

@@ -94,6 +94,16 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
   protected abstract @NotNull Stream openStream(@Nullable String header, @Nullable String lastEventId) throws Exception;
 
   /**
+   * Opens the connection: by default {@link #openStream(String, String)}. Clients override this to connect to the
+   * connection's own URL ({@link #streamingUrl}, which carries its contextSha) with its headers
+   * ({@link #streamingHeaders}).
+   */
+  protected @NotNull Stream openStream(@NotNull StreamingConnectionTracker.Connection<Stream> connection)
+      throws Exception {
+    return openStream(connection.getHeader(), connection.getLastEventId());
+  }
+
+  /**
    * @return the HTTP status Edge answered with that caused this failure, or 0 if there wasn't one
    */
   protected abstract int statusOf(@NotNull Throwable failure);
@@ -201,7 +211,7 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
     final Stream source;
 
     try {
-      source = openStream(connection.getHeader(), connection.getLastEventId());
+      source = openStream(connection);
     } catch (LinkageError e) {
       log.error("You appear to have the wrong version of a library FeatureHub uses (e.g. Jersey or Jackson) in your " +
         "classpath or a conflicting version and FeatureHub cannot start", e);

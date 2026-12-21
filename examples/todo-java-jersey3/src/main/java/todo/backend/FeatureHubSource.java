@@ -6,6 +6,7 @@ import com.segment.analytics.messages.Message;
 import io.featurehub.client.EdgeFeatureHubConfig;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.interceptor.SystemPropertyValueInterceptor;
+import io.featurehub.client.snapshot.SnapshotHandler;
 import io.featurehub.client.jersey.JerseyFeatureHubClientFactory;
 import io.featurehub.okhttp.OkHttpFeatureHubFactory;
 import io.featurehub.sdk.redis.RedisSessionStore;
@@ -22,15 +23,13 @@ import org.jetbrains.annotations.Nullable;
 import redis.clients.jedis.JedisPool;
 
 public class FeatureHubSource implements FeatureHub {
-  String featureHubUrl = FeatureHubConfig.getRequiredConfig("feature-service.host");
-  String sdkKey = FeatureHubConfig.getRequiredConfig("feature-service.api-key");
   String segmentWriteKey = FeatureHubConfig.getConfig("segment.write-key");
-  String client = FeatureHubConfig.getConfig("feature-service.client", "sse"); // sse, rest, rest-poll
   Boolean openTelemetryEnabled = Boolean.parseBoolean(FeatureHubConfig.getConfig("feature-service.opentelemetry.enabled", "false"));
-  Integer pollInterval = Integer.parseInt(FeatureHubConfig.getConfig("feature-service.poll-interval-seconds", "1")); // in seconds
+  // featurehub.client (or FEATUREHUB_CLIENT): jersey or okhttp
   Boolean useOkHttp = FeatureHubConfig.getConfig("featurehub.client", "jersey").equalsIgnoreCase("okhttp");
 
   @Nullable SegmentAnalyticsSource segmentAnalyticsSource;
+  @Nullable SnapshotHandler snapshotHandler;
 
   private final FeatureHubConfig config;
 
@@ -41,7 +40,8 @@ public class FeatureHubSource implements FeatureHub {
       // registers itself
       new LocalYamlFeatureStore(config);
     } else {
-      config = new EdgeFeatureHubConfig(featureHubUrl, sdkKey);
+      // FEATUREHUB_EDGE_URL, FEATUREHUB_CLIENT_API_KEY, FEATUREHUB_CONNECT_TYPE... or the older system properties
+      config = FeatureHubSetup.config();
 
       if (useOkHttp) {
         config.setEdgeSupplierFactory(new OkHttpFeatureHubFactory());
@@ -71,22 +71,8 @@ public class FeatureHubSource implements FeatureHub {
       config.registerValueInterceptor(new OpenTelemetryFeatureInterceptor());
     }
 
-    // support the docker e2e test standard
-    if (System.getenv("FEATUREHUB_POLLING_INTERVAL") != null) {
-      if (System.getenv("FEATUREHUB_POLLING_PASSIVE") == null) {
-        config.restPassive(Integer.parseInt(System.getenv("FEATUREHUB_POLLING_INTERVAL")));
-      } else {
-        config.restActive(Integer.parseInt(System.getenv("FEATUREHUB_POLLING_INTERVAL")));
-      }
-    } else {
-      if (client.equals("rest")) {
-        config.restPassive(pollInterval);
-      } else if (client.equals("rest-poll")) {
-        config.restActive(pollInterval);
-      } else {
-        config.streaming();
-      }
-    }
+    // GET /features: created before the connection starts, so it sees FeatureHub's first features
+    snapshotHandler = FeatureHubSetup.snapshots(config);
 
     config.init();
 
@@ -113,6 +99,11 @@ public class FeatureHubSource implements FeatureHub {
   @Override
   public SegmentAnalyticsSource segmentAnalytics() {
     return segmentAnalyticsSource;
+  }
+
+  @Override
+  public @Nullable SnapshotHandler snapshotHandler() {
+    return snapshotHandler;
   }
 
   public void close() {

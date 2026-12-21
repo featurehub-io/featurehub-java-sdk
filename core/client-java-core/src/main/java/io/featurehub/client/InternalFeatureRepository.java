@@ -59,9 +59,25 @@ public interface InternalFeatureRepository extends FeatureRepository {
   @NotNull JavascriptObjectMapper getJsonObjectMapper();
 
   /**
-   * Tell the repository that its features are not in a valid state. Only called by server eval context.
+   * A server evaluated context change is in progress: the features held are the previous context's, so readiness goes
+   * from Ready to Stale (never NotReady, the old features are still held and evaluated) until the new context's full
+   * set arrives (featurehub-protocol.yaml repository.readiness).
    */
-  void repositoryNotReady();
+  void contextChanging();
+
+  /**
+   * @deprecated use {@link #contextChanging()}, readiness now goes to Stale rather than NotReady
+   */
+  @Deprecated
+  default void repositoryNotReady() {
+    contextChanging();
+  }
+
+  /**
+   * FeatureHub says the environment is stale and will send no further updates (a 236 when polling, edge.stale when
+   * streaming), after the last features (featurehub-protocol.yaml repository.environment_stale).
+   */
+  void markEnvironmentStale();
 
   void close();
 

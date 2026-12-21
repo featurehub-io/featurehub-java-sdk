@@ -1,6 +1,7 @@
 package io.featurehub.client.edge;
 
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.FeatureStateUtils;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.Readiness;
 import io.featurehub.sse.model.SSEResultState;
@@ -39,10 +40,17 @@ public class StreamingConnectionTracker<S> {
   private final InternalFeatureRepository repository;
   private final FeatureHubConfig config;
   private final EdgeRetryService retryer;
-  // see Connection.worked()
-  private final LongSupplier workingStreamMs;
+  // the short-connection threshold (featurehub-protocol.yaml streaming.last_event_id.short_connections). Only tests
+  // lower it.
+  private final LongSupplier shortConnectionMs;
   @Nullable private Connection<S> current;
   @Nullable private String header;
+  @NotNull private String contextSha = "0";
+  // short connections in a row, and whether we have warned about them since the last connection that wasn't short
+  private int consecutiveShort;
+  private boolean warnedShort;
+  // FeatureHub told us the environment is stale (edge.stale): we stop, and it is not a failure
+  private volatile boolean environmentStale;
   @Nullable private String lastEventId;
   // have we had features (or been told we can't have them) for the current context? Until we have, server evaluated
   // callers must wait. A reconnect doesn't change this, the features we have are still for this context.
@@ -62,19 +70,22 @@ public class StreamingConnectionTracker<S> {
    */
   public static final class Connection<S> {
     @Nullable private final String header;
+    @NotNull private final String contextSha;
     @Nullable private final String lastEventId;
     @Nullable private volatile S source;
-    // has the server sent us anything other than an ack or config, and when did the stream open? See worked().
-    private volatile boolean meaningfulEvent;
-    // has the server sent us our features on this connection?
-    private volatile boolean sentFeatures;
-    private volatile long openedAt;
+    // claimed just before its request is made, so this is when the short-connection threshold starts
+    private final long requestedAt = System.nanoTime();
+    private volatile boolean opened;
+    // has it sent an event showing it works (ack, features, feature, delete_feature, config or bye), so the count of
+    // failures resets once it is past the short-connection threshold?
+    private volatile boolean resetDue;
     private volatile boolean saidBye;
-    // have we told the retryer this connection worked, so it resets its backoff?
+    // have we told the retryer it worked, so it resets its backoff?
     private volatile boolean reportedWorking;
 
-    Connection(@Nullable String header, @Nullable String lastEventId) {
+    Connection(@Nullable String header, @NotNull String contextSha, @Nullable String lastEventId) {
       this.header = header;
+      this.contextSha = contextSha;
       this.lastEventId = lastEventId;
     }
 
@@ -83,6 +94,13 @@ public class StreamingConnectionTracker<S> {
      */
     public @Nullable String getHeader() {
       return header;
+    }
+
+    /**
+     * @return the contextSha query parameter to connect with
+     */
+    public @NotNull String getContextSha() {
+      return contextSha;
     }
 
     /**
@@ -96,32 +114,21 @@ public class StreamingConnectionTracker<S> {
      * The stream has opened.
      */
     public void opened() {
-      openedAt = System.nanoTime();
+      opened = true;
     }
 
     /**
-     * Did the stream work? If it did, losing it is normal (e.g. the server's bye, or our read timeout on a quiet
-     * stream) and we reconnect straight away. If not, reconnecting straight away would loop as fast as it is dropped,
-     * so we back off. A stream that is resumed with a Last-Event-ID the server is up to date with legitimately sends
-     * nothing until it says bye or is disconnected, so staying open long enough counts as working too: features have
-     * reached us this way before, and silence just means nothing has changed. A stream that isn't resumed must be sent
-     * our features straight away, so until it has, nothing else it sends (e.g. only an ack and a bye) and however long
-     * it stays open, it never worked (e.g. a proxy that accepts the connection and passes nothing through).
-     *
-     * @param workingStreamMs - see {@link StreamingConnectionTracker#workingStreamMs(EdgeRetryService)}
+     * @return true if less than the threshold has passed since the request was sent
      */
-    public boolean worked(long workingStreamMs) {
-      if (lastEventId == null) {
-        return sentFeatures;
-      }
+    public boolean isShort(long thresholdMs) {
+      return (System.nanoTime() - requestedAt) / 1_000_000L < thresholdMs;
+    }
 
-      if (meaningfulEvent) {
-        return true;
-      }
-
-      final long opened = openedAt;
-
-      return opened != 0 && (System.nanoTime() - opened) / 1_000_000L >= workingStreamMs;
+    /**
+     * @return true if it has lasted the short-connection threshold and sent an event showing it works
+     */
+    public boolean worked(long thresholdMs) {
+      return resetDue && !isShort(thresholdMs);
     }
   }
 
@@ -152,29 +159,39 @@ public class StreamingConnectionTracker<S> {
     }
   }
 
+  /**
+   * A connection that ends less than this long after its request was sent is a failure, whatever it delivered: a cache
+   * in front of Edge replaying a closed stream (featurehub-protocol.yaml streaming.last_event_id.short_connections).
+   */
+  public static final long SHORT_CONNECTION_MS = 10_000L;
+  /**
+   * After this many short connections in a row, we warn once.
+   */
+  static final int SHORT_CONNECTIONS_WARNING = 3;
+
   public StreamingConnectionTracker(@NotNull InternalFeatureRepository repository, @NotNull FeatureHubConfig config,
                                     @NotNull EdgeRetryService retryer) {
-    this(repository, config, retryer, () -> workingStreamMs(retryer));
+    this(repository, config, retryer, () -> SHORT_CONNECTION_MS);
   }
 
   /**
-   * @param workingStreamMs - how long a stream must stay open, even sending nothing, to count as having worked. Asked
-   *                        each time a connection is lost.
+   * @param shortConnectionMs - the short-connection threshold, for tests only (the specification does not let
+   *                          applications change it). Asked each time it is needed.
    */
   public StreamingConnectionTracker(@NotNull InternalFeatureRepository repository, @NotNull FeatureHubConfig config,
-                                    @NotNull EdgeRetryService retryer, @NotNull LongSupplier workingStreamMs) {
+                                    @NotNull EdgeRetryService retryer, @NotNull LongSupplier shortConnectionMs) {
     this.repository = repository;
     this.config = config;
     this.retryer = retryer;
-    this.workingStreamMs = workingStreamMs;
+    this.shortConnectionMs = shortConnectionMs;
   }
 
   /**
-   * @return how long a stream must stay open, even sending nothing, to count as having worked. At least a second, and
-   * at least the connect timeout.
+   * @deprecated a stream works once it has sent a FeatureHub event and lasted {@link #SHORT_CONNECTION_MS}
    */
+  @Deprecated
   public static long workingStreamMs(@NotNull EdgeRetryService retryer) {
-    return Math.max(1000L, retryer.getServerConnectTimeoutMs());
+    return SHORT_CONNECTION_MS;
   }
 
   /**
@@ -204,7 +221,7 @@ public class StreamingConnectionTracker<S> {
     // only resume if this context's features have arrived. If they haven't, a server that thinks we are up to date
     // sends nothing at all, and callers would wait for features that never come. Being told we can't have them (a
     // failure) doesn't count.
-    current = new Connection<>(header, receivedFeatures ? lastEventId : null);
+    current = new Connection<>(header, contextSha, receivedFeatures ? lastEventId : null);
     retryPending = false;
 
     return current;
@@ -268,7 +285,10 @@ public class StreamingConnectionTracker<S> {
     try {
       log.trace("[featurehub-sdk] decode packet {}:{}", type, data);
 
-      if (state == SSEResultState.FAILURE) {
+      if (state == SSEResultState.ACK) {
+        // ignored whatever its data: Edge's heartbeat is an ack whose data is a JSON string, not an object
+        log.trace("[featurehub-sdk] ack");
+      } else if (state == SSEResultState.FAILURE) {
         // stops the retryer for good, so only if we are still current. Otherwise a context change racing this event
         // would have the old context's failure stop the new context's connection.
         if (!tellRetryer(connection, EdgeConnectionState.API_KEY_NOT_FOUND, reconnector)) {
@@ -278,29 +298,37 @@ public class StreamingConnectionTracker<S> {
         // a failure need not carry any data, it still has to be recorded
         retryer.convertSSEState(state, data, repository, config.getEnvironmentId());
       } else if (state == SSEResultState.CONFIG) {
-        // may stop the retryer (e.g. edge.stale), so like a failure only if we are still current
-        synchronized (lock) {
-          if (current != connection) {
-            return true;
+        if (isEdgeStale(data)) {
+          // stops the retryer, so like a failure only if we are still current
+          synchronized (lock) {
+            if (current != connection) {
+              return true;
+            }
+
+            environmentStale = true;
+            retryer.edgeConfigInfo(data);
           }
 
-          retryer.edgeConfigInfo(data);
+          // nothing more is requested and it is not a failure: the client drops the connection
+          repository.markEnvironmentStale();
+          return false;
         }
       } else {
         retryer.convertSSEState(state, data, repository, config.getEnvironmentId());
       }
 
-      if (state == SSEResultState.FEATURES) {
-        connection.sentFeatures = true;
-        // reset the timer
-        connection.reportedWorking = true;
-        tellRetryer(connection, EdgeConnectionState.SUCCESS, reconnector);
-      } else if (state == SSEResultState.BYE) {
+      if (state == SSEResultState.BYE) {
         connection.saidBye = true;
       }
 
-      if (state != SSEResultState.ACK && state != SSEResultState.CONFIG) {
-        connection.meaningfulEvent = true;
+      if (state != SSEResultState.FAILURE) {
+        // the connection works, so the count of failures resets, but only once it is past the short-connection
+        // threshold (otherwise when it is lost)
+        connection.resetDue = true;
+
+        if (!connection.isShort(shortConnectionMs.getAsLong())) {
+          reportWorking(connection, reconnector);
+        }
       }
 
       if (state == SSEResultState.FEATURES || state == SSEResultState.FAILURE) {
@@ -341,6 +369,37 @@ public class StreamingConnectionTracker<S> {
   }
 
   /**
+   * A config event says the environment is stale if it is a JSON object with an edge.stale key, whatever its value.
+   * Anything else (no such key, or data that is not a JSON object) is ignored.
+   */
+  private boolean isEdgeStale(@Nullable String data) {
+    if (data == null) {
+      return false;
+    }
+
+    try {
+      return repository.getJsonObjectMapper().readMapValue(data).containsKey("edge.stale");
+    } catch (Exception e) {
+      log.trace("[featurehub-sdk] ignoring config event that is not a JSON object: {}", data);
+      return false;
+    }
+  }
+
+  /**
+   * The connection has shown it works and is past the short-connection threshold: the retryer resets its backoff, once.
+   */
+  private void reportWorking(@NotNull Connection<S> connection, @NotNull EdgeReconnector reconnector) {
+    synchronized (lock) {
+      if (current != connection || connection.reportedWorking) {
+        return;
+      }
+
+      connection.reportedWorking = true;
+      retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector);
+    }
+  }
+
+  /**
    * Tells the retryer how the connection is doing, as long as it is still the current one. Done under the lock, so a
    * connection a context change has replaced can never reach the retryer.
    *
@@ -367,7 +426,8 @@ public class StreamingConnectionTracker<S> {
    */
   public boolean connectionLost(@NotNull Connection<S> connection, int status, @NotNull EdgeReconnector reconnector) {
     final List<CompletableFuture<Readiness>> waiting;
-    final boolean worked = connection.worked(workingStreamMs.getAsLong());
+    final boolean isShort = connection.isShort(shortConnectionMs.getAsLong());
+    boolean warnShort = false;
 
     synchronized (lock) {
       waiting = releaseLocked(connection, true);
@@ -376,14 +436,32 @@ public class StreamingConnectionTracker<S> {
         return false;
       }
 
+      // a connection that failed before its stream opened is a failure as usual, not a short connection
+      if (connection.opened) {
+        if (isShort) {
+          consecutiveShort++;
+          warnShort = consecutiveShort >= SHORT_CONNECTIONS_WARNING && !warnedShort;
+          warnedShort = warnedShort || warnShort;
+        } else {
+          consecutiveShort = 0;
+          warnedShort = false;
+        }
+      }
+
       try {
-        tellRetryerLost(connection, status, worked, reconnector);
+        tellRetryerLost(connection, status, isShort, reconnector);
       } catch (RuntimeException e) {
         // e.g. the retryer's pool was shut down under it. No reconnect is coming, so a later poll or context change
         // may connect, and those waiting must still be released below.
         log.error("[featurehub-sdk] failed to tell the retryer the connection was lost", e);
         retryPending = false;
       }
+    }
+
+    if (warnShort) {
+      log.warn("[featurehub-sdk] {} event streams in a row from {} ended within {}ms of being requested: something in " +
+          "front of FeatureHub Edge (a cache or CDN) is ending them early. Edge's event streams must not be cached, " +
+          "they must be passed through.", SHORT_CONNECTIONS_WARNING, config.baseUrl(), shortConnectionMs.getAsLong());
     }
 
     // if the retryer has stopped there won't be a reconnect
@@ -393,37 +471,30 @@ public class StreamingConnectionTracker<S> {
   }
 
   // must hold the lock
-  private void tellRetryerLost(@NotNull Connection<S> connection, int status, boolean worked,
+  private void tellRetryerLost(@NotNull Connection<S> connection, int status, boolean isShort,
                                @NotNull EdgeReconnector reconnector) {
-    if (worked && !connection.reportedWorking) {
-      // a resumed stream the server is up to date with never sends features, but it worked, so the backoff must
-      // reset as it does when features arrive, or after a few failures every later backoff stays at its maximum
+    if (EdgeStatus.requestsArePointless(status)) {
+      // every 4xx, 429 included: the key is rejected, and retrying won't change that
+      retryer.edgeResult(EdgeConnectionState.API_KEY_NOT_FOUND, reconnector);
+      return;
+    }
+
+    if (isShort) {
+      // a short connection is a failure, and nothing it delivered resets the count of failures
+      retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector);
+      return;
+    }
+
+    if (connection.resetDue && !connection.reportedWorking) {
+      // an event earned a reset during the threshold, made now it has passed, before the end is counted
       connection.reportedWorking = true;
       retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector);
     }
 
-    retryer.edgeResult(lostState(connection, status, worked), reconnector);
-  }
-
-  private EdgeConnectionState lostState(@NotNull Connection<S> connection, int status, boolean worked) {
-    if (EdgeStatus.isApiKeyNotFound(status)) {
-      // the api key doesn't exist, retrying won't change that
-      return EdgeConnectionState.API_KEY_NOT_FOUND;
-    }
-
-    if (EdgeStatus.isNotPermitted(status)) {
-      // we aren't allowed in (often a wrong url), retrying won't change that
-      return EdgeConnectionState.FAILURE;
-    }
-
-    if (!worked) {
-      // the stream never worked (we couldn't connect or resolve the host, too many requests, a 5xx, or it accepted us
-      // and then dropped the connection), so back off before trying again rather than reconnecting immediately as we
-      // do when a working stream drops
-      return EdgeConnectionState.CONNECTION_FAILURE;
-    }
-
-    return connection.saidBye ? EdgeConnectionState.SERVER_SAID_BYE : EdgeConnectionState.SERVER_WAS_DISCONNECTED;
+    // a bye ends a connection cleanly. Without one (a 5xx, 1xx or 3xx, a network error, a timeout, or the stream just
+    // ending) it ended with an error, and is a failure: backed off
+    retryer.edgeResult(connection.saidBye ? EdgeConnectionState.SERVER_SAID_BYE : EdgeConnectionState.CONNECTION_FAILURE,
+      reconnector);
   }
 
   /**
@@ -469,15 +540,16 @@ public class StreamingConnectionTracker<S> {
 
   /**
    * Releases those who were waiting on a connection that has gone. Anyone who started waiting after it went waits for
-   * the reconnect, unless no features are coming at all, in which case nobody must be left waiting, and if we never
-   * had any features we have failed.
+   * the reconnect, unless no features are coming at all, in which case nobody must be left waiting, and the
+   * connection has failed (stopping_for_good).
    *
    * @param forGood - true if no features are coming
    */
   private void stopped(@NotNull List<CompletableFuture<Readiness>> waiting, boolean forGood) {
-    // before anyone is told, so they are told we have failed
-    if (forGood) {
-      EdgeStatus.failIfNeverReady(repository, "streaming");
+    // nothing will reconnect: a permanent failure (Failed before features, Stale after), unless FeatureHub told us the
+    // environment is stale. Before anyone is told, so they are told where we are.
+    if (forGood && !environmentStale) {
+      repository.notify(SSEResultState.FAILURE, "streaming");
     }
 
     complete(waiting);
@@ -514,6 +586,15 @@ public class StreamingConnectionTracker<S> {
    */
   public @NotNull ContextChange<S> contextChange(@Nullable String newHeader,
                                                  @NotNull CompletableFuture<Readiness> change) {
+    return contextChange(newHeader, FeatureStateUtils.contextSha(newHeader), change);
+  }
+
+  /**
+   * As {@link #contextChange(String, CompletableFuture)}, with the contextSha to connect with.
+   */
+  public @NotNull ContextChange<S> contextChange(@Nullable String newHeader, @Nullable String newContextSha,
+                                                 @NotNull CompletableFuture<Readiness> change) {
+    final String sha = newContextSha == null ? FeatureStateUtils.contextSha(newHeader) : newContextSha;
     final boolean serverEvaluated = config.isServerEvaluation();
     S previous = null;
     boolean contextChanged = false;
@@ -527,6 +608,7 @@ public class StreamingConnectionTracker<S> {
       if (serverEvaluated && !closed && !retryer.isStopped() && !Objects.equals(newHeader, header)) {
         contextChanged = true;
         header = newHeader;
+        contextSha = sha;
         // the context has changed, so the server's event stream is no longer the one we were following
         lastEventId = null;
         contextHasFeatures = false;

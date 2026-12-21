@@ -51,7 +51,7 @@ public abstract class StreamingEdgeService<S> implements EdgeService, EdgeReconn
   @Override
   public @NotNull Future<Readiness> contextChange(@Nullable String newHeader, @Nullable String contextSha) {
     final CompletableFuture<Readiness> change = new CompletableFuture<>();
-    final StreamingConnectionTracker.ContextChange<S> todo = connections.contextChange(newHeader, change);
+    final StreamingConnectionTracker.ContextChange<S> todo = connections.contextChange(newHeader, contextSha, change);
 
     if (todo.getPrevious() != null) {
       closeConnection(todo.getPrevious());
@@ -131,10 +131,38 @@ public abstract class StreamingEdgeService<S> implements EdgeService, EdgeReconn
   }
 
   /**
-   * @return how long a stream must stay open, even sending nothing, to count as having worked. At least a second, and
-   * at least the connect timeout. Asked by the tracker each time a connection is lost.
+   * @return the short-connection threshold: a connection that ends sooner than this after its request is a failure,
+   * and only after it do events reset the backoff. Overridden only by tests: the specification does not let
+   * applications change it.
    */
   protected long workingStreamMs() {
-    return StreamingConnectionTracker.workingStreamMs(retryer);
+    return StreamingConnectionTracker.SHORT_CONNECTION_MS;
+  }
+
+  /**
+   * @return the URL of a connection: &lt;host&gt;/features/&lt;key&gt;?contextSha=&lt;sha&gt;&amp;sdk_version=2
+   */
+  protected @NotNull String streamingUrl(@NotNull StreamingConnectionTracker.Connection<S> connection) {
+    return EdgeRequest.streamingUrl(config, connection.getContextSha());
+  }
+
+  /**
+   * @return the headers of a connection: the extra headers, then the SDK's own (x-featurehub, Last-Event-ID, X-SDK),
+   * which an extra header never replaces
+   */
+  protected @NotNull java.util.Map<String, String> streamingHeaders(
+      @NotNull StreamingConnectionTracker.Connection<S> connection, @NotNull String sdkHeader) {
+    final java.util.Map<String, String> headers = new java.util.LinkedHashMap<>(EdgeRequest.extraHeaders(config));
+
+    if (connection.getHeader() != null) {
+      headers.put("x-featurehub", connection.getHeader());
+    }
+
+    if (connection.getLastEventId() != null) {
+      headers.put("Last-Event-ID", connection.getLastEventId());
+    }
+
+    headers.put("X-SDK", sdkHeader);
+    return headers;
   }
 }

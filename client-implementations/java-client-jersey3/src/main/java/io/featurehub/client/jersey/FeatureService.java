@@ -1,20 +1,38 @@
 package io.featurehub.client.jersey;
 
-import cd.connect.openapi.support.ApiResponse;
-import io.featurehub.sse.model.FeatureEnvironmentCollection;
-import io.featurehub.sse.model.FeatureStateUpdate;
+import java.util.Map;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.List;
-import java.util.Map;
-
+/**
+ * The HTTP requests the Jersey clients make to Edge. What they carry and what their answers mean is decided in core
+ * (EdgePolling and FeatureUpdates), so this only moves bytes.
+ */
 public interface FeatureService {
-  @NotNull ApiResponse<List<FeatureEnvironmentCollection>> getFeatureStates(@NotNull List<String> apiKey,
-                                                                            @Nullable String contextSha,
-                                                                            @Nullable Map<String, String> extraHeaders);
-  int setFeatureState(@NotNull String apiKey,
-                      @NotNull String featureKey,
-                      @NotNull FeatureStateUpdate featureStateUpdate,
-                      @Nullable Map<String, String> extraHeaders);
+  /**
+   * An answer from Edge.
+   */
+  final class EdgeResponse {
+    public final int status;
+    @Nullable public final String etag;
+    @Nullable public final String retryAfter;
+    @Nullable public final String body;
+
+    public EdgeResponse(int status, @Nullable String etag, @Nullable String retryAfter, @Nullable String body) {
+      this.status = status;
+      this.etag = etag;
+      this.retryAfter = retryAfter;
+      this.body = body;
+    }
+  }
+
+  /**
+   * GET the url with these headers
+   */
+  @NotNull EdgeResponse get(@NotNull String url, @NotNull Map<String, String> headers);
+
+  /**
+   * PUT this JSON to the url with these headers
+   */
+  @NotNull EdgeResponse put(@NotNull String url, @NotNull String json, @NotNull Map<String, String> headers);
 }

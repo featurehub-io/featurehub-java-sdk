@@ -1,0 +1,6 @@
+**/target
+.git
+.idea
+**/*.iml
+unmaintained
+v17-and-above

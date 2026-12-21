@@ -42,4 +42,11 @@ public class OkHttpFeatureHubFactory implements FeatureHubClientFactory {
   public Supplier<TestApi> createTestApi(@NotNull FeatureHubConfig config) {
     return () -> new TestClient(config);
   }
+
+  @Override
+  @NotNull
+  public Supplier<EdgeService> createSnapshotEdge(@NotNull FeatureHubConfig config,
+                                                  @Nullable InternalFeatureRepository repository) {
+    return () -> new SnapshotClient(repository, config);
+  }
 }

@@ -97,7 +97,7 @@ class BlockingStreamEdgeServiceSpec extends Specification {
     where:
       status | state
       404    | EdgeConnectionState.API_KEY_NOT_FOUND
-      403    | EdgeConnectionState.FAILURE
+      403    | EdgeConnectionState.API_KEY_NOT_FOUND
       503    | EdgeConnectionState.CONNECTION_FAILURE
   }
 

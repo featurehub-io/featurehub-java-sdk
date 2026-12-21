@@ -1,12 +1,15 @@
 package io.featurehub.client.edge;
 
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.FeatureHubEnvironment;
+import io.featurehub.client.FeatureHubValidationException;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.javascript.JavascriptObjectMapper;
 import io.featurehub.javascript.JavascriptServiceLoader;
 import io.featurehub.sse.model.FeatureState;
 import io.featurehub.sse.model.SSEResultState;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +51,21 @@ public class EdgeRetryer implements EdgeRetryService {
    */
   public static final int DEFAULT_BYE_BACKOFF_MS = 300;
   /**
+   * No wait before a reconnection is shorter than this, whatever is configured
+   * (featurehub-protocol.yaml streaming.connection_errors.minimums).
+   */
+  public static final int MINIMUM_RECONNECT_DELAY_MS = 100;
+  /**
+   * The SSE read timeout unless one is configured: more than the 5 minutes Edge may keep a connection quiet for.
+   */
+  public static final int DEFAULT_SSE_READ_TIMEOUT_MS = 360_000;
+  // how long Edge may keep a stream quiet
+  private static final int QUIET_STREAM_MS = 300_000;
+  /**
+   * How much each consecutive failure multiplies the backoff by, or null for a random amount between 1 and 2.
+   */
+  @Nullable private final Double backoffGrowth;
+  /**
    * backoffMultiplier - this is how much to multiply the backoff - the backoff is a random value between 0 and 1, which is multiplied by this
    * value.
    */
@@ -60,6 +78,7 @@ public class EdgeRetryer implements EdgeRetryService {
    * if the connectionk attempt to connect fails, how long do we wait before attempting to reconnect
    */
   private final int connectionFailureBackoffTimeMs;
+  private final int serverConnectTimeoutMs;
   private final JavascriptObjectMapper mapper = JavascriptServiceLoader.load();
 
   // if this is set, then we stop recognizing any further requests from the connection,
@@ -84,15 +103,39 @@ public class EdgeRetryer implements EdgeRetryService {
   protected EdgeRetryer(int serverReadTimeoutMs, int serverDisconnectRetryMs, int serverByeReconnectMs,
                         int backoffMultiplier, int maximumBackoffTimeMs, int serverConnectTimeoutMs,
                         int byeBackoffMs) {
+    this(serverReadTimeoutMs, serverDisconnectRetryMs, serverByeReconnectMs, backoffMultiplier, maximumBackoffTimeMs,
+      serverConnectTimeoutMs, byeBackoffMs, null);
+  }
+
+  /**
+   * @param backoffGrowth - how much each consecutive failure multiplies the backoff by (at least 1), or null for a
+   *                      random amount between 1 and 2
+   */
+  protected EdgeRetryer(int serverReadTimeoutMs, int serverDisconnectRetryMs, int serverByeReconnectMs,
+                        int backoffMultiplier, int maximumBackoffTimeMs, int serverConnectTimeoutMs,
+                        int byeBackoffMs, @Nullable Double backoffGrowth) {
+    this(serverReadTimeoutMs, serverDisconnectRetryMs, serverByeReconnectMs, backoffMultiplier, maximumBackoffTimeMs,
+      serverConnectTimeoutMs, byeBackoffMs, backoffGrowth, serverConnectTimeoutMs);
+  }
+
+  /**
+   * @param initialRetryDelayMs - how long to wait before reconnecting after a first failure
+   */
+  protected EdgeRetryer(int serverReadTimeoutMs, int serverDisconnectRetryMs, int serverByeReconnectMs,
+                        int backoffMultiplier, int maximumBackoffTimeMs, int serverConnectTimeoutMs,
+                        int byeBackoffMs, @Nullable Double backoffGrowth, int initialRetryDelayMs) {
+    this.backoffGrowth = backoffGrowth;
+    this.serverConnectTimeoutMs = serverConnectTimeoutMs;
     this.serverReadTimeoutMs = serverReadTimeoutMs;
     this.serverDisconnectRetryMs = serverDisconnectRetryMs;
     this.serverByeReconnectMs = serverByeReconnectMs;
-    this.byeBackoffMs = byeBackoffMs;
+    // never a tight reconnect loop after a bye or a disconnect
+    this.byeBackoffMs = Math.max(MINIMUM_RECONNECT_DELAY_MS, byeBackoffMs);
     this.backoffMultiplier = backoffMultiplier;
     this.maximumBackoffTimeMs = maximumBackoffTimeMs;
 
     currentBackoffMultiplier = backoffMultiplier;
-    this.connectionFailureBackoffTimeMs = serverConnectTimeoutMs;
+    this.connectionFailureBackoffTimeMs = initialRetryDelayMs;
 
     executorService = makeExecutorService();
   }
@@ -198,9 +241,9 @@ public class EdgeRetryer implements EdgeRetryService {
     try {
       Map<String, Object> data = mapper.readMapValue(config);
 
+      // its presence alone means stale, whatever the value
       if (data.containsKey("edge.stale")) {
-        log.info("[featurehubsdk] - your SaaS account has reached the limit of the usage you have allowed yourself. Please increase usage in Billing or stop polling.");
-        stopped = true; // force us to stop trying for this connection
+        stopped = true; // never reconnect
       }
     } catch (IOException e) {
       // ignored
@@ -241,7 +284,8 @@ public class EdgeRetryer implements EdgeRetryService {
       }
 
       if (state == SSEResultState.FAILURE) {
-        EdgeStatus.failIfNeverReady(repository, "streaming");
+        // the key is rejected: a permanent failure (Failed before features, Stale after)
+        repository.notify(SSEResultState.FAILURE, "streaming");
       }
     } catch (IOException jpe) {
       throw new RuntimeException("JSON failed", jpe);
@@ -264,6 +308,13 @@ public class EdgeRetryer implements EdgeRetryService {
 
   @Override
   public int getServerConnectTimeoutMs() {
+    return serverConnectTimeoutMs;
+  }
+
+  /**
+   * @return how long we wait before reconnecting after a first failure
+   */
+  public int getInitialRetryDelayMs() {
     return connectionFailureBackoffTimeMs;
   }
 
@@ -341,7 +392,9 @@ public class EdgeRetryer implements EdgeRetryService {
   public long calculateBackoff(int baseTime, int backoff) {
     final long randomBackoff = baseTime + (long) ((1 + Math.random()) * backoff);
 
-    final long finalBackoff = randomBackoff > maximumBackoffTimeMs ? maximumBackoffTimeMs : randomBackoff;
+    // capped at the maximum, but never a tight reconnect loop, whatever is configured
+    final long finalBackoff = Math.max(MINIMUM_RECONNECT_DELAY_MS,
+      randomBackoff > maximumBackoffTimeMs ? maximumBackoffTimeMs : randomBackoff);
 
     log.trace("[featurehub-sdk] backing off {}", finalBackoff);
 
@@ -349,7 +402,7 @@ public class EdgeRetryer implements EdgeRetryService {
   }
 
   public int newBackoff(int currentBackoff) {
-    int backoff = (int) ((1 + Math.random()) * currentBackoff);
+    int backoff = (int) ((backoffGrowth == null ? 1 + Math.random() : backoffGrowth) * currentBackoff);
 
     if (backoff < 2) {
       backoff = 3;
@@ -371,16 +424,25 @@ public class EdgeRetryer implements EdgeRetryService {
     private int backoffMultiplier;
     private int maximumBackoffTimeMs;
     private int serverConnectTimeoutMs;
+    @Nullable private Integer initialRetryDelayMs;
+    @Nullable private Double backoffGrowth;
 
     private EdgeRetryerClientType clientType = EdgeRetryerClientType.NONE;
 
+    /**
+     * Defaults come from the environment variables every server-side FeatureHub SDK reads
+     * (featurehub-protocol.yaml providers.environment_variables), then from the older featurehub.edge.* settings,
+     * then the defaults below. Anything set on the builder wins over all of them.
+     */
     private EdgeRetryerBuilder() {
       // 5s by default, shouldn't be longer than that just to connect
-      serverConnectTimeoutMs = propertyOrEnv("featurehub.edge.server-connect-timeout-ms", "5000");
-      // 3m (180 seconds), should be higher if the server is configured for longer by default
-      serverSseReadTimeoutMs = propertyOrEnv("featurehub.edge.server-sse-read-timeout-ms", "180000");
-      // 15s - should be very fast for a REST request as its a connect, read and disconnect process
-      serverRestReadTimeoutMs = propertyOrEnv("featurehub.edge.server-rest-read-timeout-ms", "150000");
+      serverConnectTimeoutMs = envOr(FeatureHubEnvironment.SSE_CONNECT_TIMEOUT,
+        "featurehub.edge.server-connect-timeout-ms", "5000");
+      // more than 5 minutes: Edge may keep a stream quiet that long before saying bye
+      serverSseReadTimeoutMs = envOr(FeatureHubEnvironment.SSE_READ_TIMEOUT,
+        "featurehub.edge.server-sse-read-timeout-ms", Integer.toString(DEFAULT_SSE_READ_TIMEOUT_MS));
+      serverRestReadTimeoutMs = envOr(FeatureHubEnvironment.POLLING_REQ_TIMEOUT,
+        "featurehub.edge.server-rest-read-timeout-ms", "150000");
 
       serverDisconnectRetryMs = propertyOrEnv("featurehub.edge.server-disconnect-retry-ms",
         "0"); // immediately try and reconnect if disconnected
@@ -390,11 +452,21 @@ public class EdgeRetryer implements EdgeRetryService {
       // in a loop
       byeBackoffMs = propertyOrEnv("featurehub.edge.bye-backoff-ms", Integer.toString(DEFAULT_BYE_BACKOFF_MS));
       backoffMultiplier = propertyOrEnv("featurehub.edge.backoff-multiplier", "10");
-      maximumBackoffTimeMs = propertyOrEnv("featurehub.edge.maximum-backoff-ms", "30000");
+      maximumBackoffTimeMs = envOr(FeatureHubEnvironment.SSE_MAX_RETRY_DELAY, "featurehub.edge.maximum-backoff-ms",
+        "30000");
+
+      final Duration initial = FeatureHubEnvironment.durationOrWarn(FeatureHubEnvironment.SSE_INITIAL_RETRY_DELAY);
+      initialRetryDelayMs = initial == null ? null : (int) initial.toMillis();
+      backoffGrowth = FeatureHubEnvironment.backoffMultiplier();
     }
 
     private int propertyOrEnv(@NotNull String name, String defaultVal) {
       return Integer.parseInt(FeatureHubConfig.getConfig(name, defaultVal));
+    }
+
+    private int envOr(@NotNull String variable, @NotNull String legacyName, @NotNull String defaultVal) {
+      final Duration duration = FeatureHubEnvironment.durationOrWarn(variable);
+      return duration == null ? propertyOrEnv(legacyName, defaultVal) : (int) duration.toMillis();
     }
 
     public static EdgeRetryerBuilder anEdgeRetrier() {
@@ -403,6 +475,28 @@ public class EdgeRetryer implements EdgeRetryService {
 
     public EdgeRetryerBuilder withServerConnectTimeoutMs(int serverConnectTimeoutMs) {
       this.serverConnectTimeoutMs = serverConnectTimeoutMs;
+      return this;
+    }
+
+    /**
+     * How long to wait before reconnecting after a first failure; each consecutive failure waits longer, up to the
+     * maximum. Defaults to the connect timeout.
+     */
+    public EdgeRetryerBuilder withInitialRetryDelayMs(int initialRetryDelayMs) {
+      this.initialRetryDelayMs = initialRetryDelayMs;
+      return this;
+    }
+
+    /**
+     * How much each consecutive failure multiplies the backoff by: at least 1. By default a random amount between 1
+     * and 2.
+     */
+    public EdgeRetryerBuilder withBackoffGrowth(double backoffGrowth) {
+      if (backoffGrowth < 1) {
+        throw new FeatureHubValidationException("the backoff growth must be at least 1");
+      }
+
+      this.backoffGrowth = backoffGrowth;
       return this;
     }
 
@@ -426,11 +520,17 @@ public class EdgeRetryer implements EdgeRetryService {
       return this;
     }
 
+    /**
+     * The longest wait between reconnection attempts.
+     */
     public EdgeRetryerBuilder withMaximumBackoffTimeMs(int maximumBackoffTimeMs) {
       this.maximumBackoffTimeMs = maximumBackoffTimeMs;
       return this;
     }
 
+    /**
+     * The read timeout of a stream: it should be more than 5 minutes, as Edge may keep a stream quiet that long.
+     */
     public EdgeRetryerBuilder withSseReadTimeoutTimeMs(int ms) {
       this.serverSseReadTimeoutMs = ms;
       return this;
@@ -456,9 +556,16 @@ public class EdgeRetryer implements EdgeRetryService {
         throw new RuntimeException("FeatureHub Retryer does not know what read timeout to use");
       }
 
-      return new EdgeRetryer(clientType == EdgeRetryerClientType.SSE ? serverSseReadTimeoutMs : serverRestReadTimeoutMs, serverDisconnectRetryMs, serverByeReconnectMs, backoffMultiplier
-        , maximumBackoffTimeMs, serverConnectTimeoutMs, byeBackoffMs
-        );
+      if (clientType == EdgeRetryerClientType.SSE && serverSseReadTimeoutMs > 0 &&
+          serverSseReadTimeoutMs <= QUIET_STREAM_MS) {
+        log.warn("[featurehub-sdk] the SSE read timeout of {}ms is 5 minutes or less: FeatureHub Edge may keep a stream " +
+          "quiet for up to 5 minutes, and each time it does the stream will time out and be counted as a failure. " +
+          "Use more than 5 minutes.", serverSseReadTimeoutMs);
+      }
+
+      return new EdgeRetryer(clientType == EdgeRetryerClientType.SSE ? serverSseReadTimeoutMs : serverRestReadTimeoutMs,
+        serverDisconnectRetryMs, serverByeReconnectMs, backoffMultiplier, maximumBackoffTimeMs, serverConnectTimeoutMs,
+        byeBackoffMs, backoffGrowth, initialRetryDelayMs == null ? serverConnectTimeoutMs : initialRetryDelayMs);
     }
   }
 }

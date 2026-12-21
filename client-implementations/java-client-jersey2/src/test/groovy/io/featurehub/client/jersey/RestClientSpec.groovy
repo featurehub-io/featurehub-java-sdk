@@ -1,392 +1,150 @@
 package io.featurehub.client.jersey
 
-import cd.connect.openapi.support.ApiResponse
 import io.featurehub.client.FeatureHubConfig
 import io.featurehub.client.InternalFeatureRepository
 import io.featurehub.client.Readiness
 import io.featurehub.client.edge.EdgeRetryService
-import io.featurehub.sse.model.FeatureEnvironmentCollection
+import io.featurehub.javascript.Jackson2ObjectMapper
 import io.featurehub.sse.model.SSEResultState
 import spock.lang.Specification
 
-import javax.ws.rs.RedirectionException
-import javax.ws.rs.WebApplicationException
-import javax.ws.rs.core.Response
+import javax.ws.rs.ProcessingException
 
+/**
+ * The Jersey polling client's wiring: the rules it follows are EdgePolling's (core EdgePollingSpec), these check
+ * that what it sends and receives reaches them.
+ */
 class RestClientSpec extends Specification {
   FeatureService featureService
   RestClient client
   InternalFeatureRepository repo
   FeatureHubConfig config
-  List<String> apiKeys
   EdgeRetryService retryer
+  Map<String, String> extraHeaders = [:]
+
+  static final String ENV = 'b4e1d6a2-6f3c-4e8b-9a2d-0c1f2e3d4a5b'
 
   def setup() {
-    apiKeys = ["123"]
     featureService = Mock()
     repo = Mock()
+    repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
     config = Mock()
     retryer = Mock()
+    config.baseUrl() >> 'http://edge.omu.co'
+    config.apiKeys() >> ['ling', 'orm']
     config.isServerEvaluation() >> true
-    client = new RestClient(repo, featureService, config, retryer, 0)
+    config.getExtraHeaders() >> { extraHeaders }
+    client = new RestClient(repo, featureService, config, retryer, 60)
   }
 
-  ApiResponse<List<FeatureEnvironmentCollection>> build(int statusCode = 200, List<FeatureEnvironmentCollection> data = [], Map<String, String> headers = [:]) {
-    def response = Response.status(statusCode)
-
-    if (data != null)
-      response.entity(data)
-    if (!headers?.isEmpty()) {
-      headers.forEach { key, value -> response.header(key, value) }
-    }
-
-    return new ApiResponse<List<FeatureEnvironmentCollection>>(statusCode, null, data, response.build())
+  static FeatureService.EdgeResponse answer(int status, String body = null, String etag = null) {
+    return new FeatureService.EdgeResponse(status, etag, null, body)
   }
 
-  // ---------------------------------------------------------------------------
-  // poll() — status code handling
-  // ---------------------------------------------------------------------------
+  static String body(String features = '[]', Integer pollInterval = null) {
+    return """[{"id": "${ENV}", "features": ${features}${pollInterval == null ? '' : ", \"pollInterval\": ${pollInterval}"}}]"""
+  }
 
-  def "a 200 poll updates the repository and returns readiness"() {
+  def "a poll asks for every API key, the context and sdk_version 2, and applies what comes back"() {
     given:
-      def response = build()
+      String url
+      Map<String, String> headers
     when:
-      def result = client.poll().get()
+      client.contextChange('userkey=ling', 'sha-ling').get()
     then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> response
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-      0 * _
-      result == Readiness.Ready
+      1 * featureService.get(_, _) >> { args -> url = args[0]; headers = args[1]; answer(200, body("""[{"id": "${UUID.randomUUID()}", "key": "kwong", "version": 1, "type": "BOOLEAN", "value": true}]""")) }
+      1 * repo.updateFeatures({ it*.key == ['kwong'] && it[0].environmentId.toString() == ENV }, 'polling')
+      url == 'http://edge.omu.co/features?apiKey=ling&apiKey=orm&contextSha=sha-ling&sdk_version=2'
+      headers['x-featurehub'] == 'userkey=ling'
+      headers['X-SDK'].startsWith('Java-Jersey')
   }
 
-  def "a 236 poll updates the repository and stops the client"() {
+  def "the ETag of an applied response is sent with the next poll, and still after a 304"() {
     given:
-      def response = build(236)
+      List<Map<String, String>> sent = []
     when:
-      def result = client.poll().get()
+      3.times { client.poll().get() }
     then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> response
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-      0 * _
-      client.stopped
-      result == Readiness.Ready
+      3 * featureService.get(_, { sent << it; true }) >>> [answer(200, body(), '"etag-isaan"'), answer(304), answer(304)]
+      sent*.get('If-None-Match') == [null, '"etag-isaan"', '"etag-isaan"']
   }
 
-  def "a 5xx poll does not stop the client and does not notify failure"() {
-    given:
-      def response = build(503)
-    when:
-      def result = client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> response
-      1 * repo.readiness >> Readiness.NotReady
-      0 * _
-      !client.stopped
-      result == Readiness.NotReady
-  }
-
-  def "a 400 poll stops the client and notifies failure"() {
-    given:
-      def response = build(400)
-    when:
-      def result = client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> response
-      1 * repo.notify(SSEResultState.FAILURE, "polling")
-      2 * repo.readiness >>> [Readiness.NotReady, Readiness.Failed]
-      0 * _
-      client.stopped
-      result == Readiness.Failed
-  }
-
-  def "a 404 poll stops the client and notifies failure"() {
-    given:
-      def response = build(404)
-    when:
-      def result = client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> response
-      1 * repo.notify(SSEResultState.FAILURE, "polling")
-      2 * repo.readiness >>> [Readiness.NotReady, Readiness.Failed]
-      0 * _
-      client.stopped
-      result == Readiness.Failed
-  }
-
-  def "a pointless request stops the client and notifies failure, whether its status is returned or thrown"() {
-    given:
-      repo.readiness >> Readiness.NotReady
+  def "a pollInterval in the body replaces the interval"() {
     when:
       client.poll().get()
     then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> { thrown ? { throw new WebApplicationException(Response.status(status).build()) }() : build(status) }
-      1 * repo.notify(SSEResultState.FAILURE, "polling")
-      client.stopped
-    where:
-      status | thrown
-      400    | false
-      401    | false
-      403    | false
-      404    | false
-      400    | true
-      401    | true
-      403    | true
-      404    | true
+      1 * featureService.get(_, _) >> answer(200, body('[]', 30))
+      client.currentIntervalMs() == 30_000
+      client.currentInterval() == 30
   }
 
-  def "an error that may go away doesn't stop the client or change our readiness, whether its status is returned or thrown"() {
+  def "a 236 applies the features, marks the environment stale and stops polling"() {
+    when:
+      client.poll().get()
+      client.poll().get()
+    then:
+      1 * featureService.get(_, _) >> answer(236, body())
+      1 * repo.updateFeatures(_, 'polling')
+      1 * repo.markEnvironmentStale()
+      client.stopped
+  }
+
+  def "a #status notifies failure and stops polling"() {
+    when:
+      client.poll().get()
+      client.contextChange('userkey=orm', 'sha-orm').get()
+    then:
+      1 * featureService.get(_, _) >> answer(status)
+      1 * repo.notify(SSEResultState.FAILURE, 'polling')
+      client.stopped
+    where:
+      status << [400, 401, 403, 404, 429]
+  }
+
+  def "a #status, or a server that can't be reached, keeps polling and notifies nothing"() {
+    given:
+      repo.getReadiness() >> Readiness.Ready
     when:
       def result = client.poll().get()
-    then: "only a 400, 401, 403 or 404 means further requests are pointless"
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> { thrown ? { throw new WebApplicationException(Response.status(status).build()) }() : build(status) }
-      _ * repo.readiness >> Readiness.Ready
+      client.poll().get()
+    then:
+      2 * featureService.get(_, _) >>> [answer(status, 'keep silent')] >> { throw new ProcessingException('fwend') }
       0 * repo.notify(*_)
+      0 * repo.updateFeatures(*_)
       !client.stopped
       result == Readiness.Ready
     where:
-      status | thrown
-      429    | false
-      503    | false
-      429    | true
-      503    | true
+      status << [500, 503]
   }
 
-  def "once stopped, a poll makes no further requests"() {
-    given: "the server rejected us"
-      config.apiKeys() >> apiKeys
-      featureService.getFeatureStates(*_) >> build(404)
-      client.poll().get()
+  def "extra headers are sent, but never in place of the SDK's own"() {
+    given:
+      extraHeaders = ['X-Gateway': 'chago', 'X-FeatureHub': 'fiona', 'If-None-Match': 'tofu']
+      Map<String, String> headers
     when:
-      def result = client.poll().get()
+      client.poll().get()
     then:
-      0 * featureService.getFeatureStates(*_)
-      1 * repo.readiness >> Readiness.Failed
-      result == Readiness.Failed
+      1 * featureService.get(_, _) >> { args -> headers = args[1]; answer(500) }
+      headers == ['X-Gateway': 'chago', 'X-SDK': headers['X-SDK']]
   }
 
-  def "once closed, the client is stopped and a poll makes no requests"() {
+  def "a server evaluated context change makes a request only for a new context"() {
+    given:
+      repo.getReadiness() >> Readiness.Ready
+      featureService.get(_, _) >> answer(200, body(), '"etag-ling"')
+      client.contextChange('userkey=ling', 'sha-ling').get()
+    expect:
+      !client.needsContextChange('userkey=ling', 'sha-ling')
+      client.needsContextChange('userkey=orm', 'sha-orm')
+  }
+
+  def "close stops polling"() {
     when:
       client.close()
       client.poll().get()
     then:
+      1 * retryer.close()
+      0 * featureService.get(*_)
       client.stopped
-      0 * featureService.getFeatureStates(*_)
-  }
-
-  // ---------------------------------------------------------------------------
-  // 304 handling — Jersey throws RedirectionException for 304
-  // ---------------------------------------------------------------------------
-
-  def "a 304 response is silently ignored — no update, no failure notification"() {
-    given:
-      def re = new RedirectionException(Response.status(304).build())
-    when:
-      def result = client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> { throw re }
-      1 * repo.readiness >> Readiness.Ready
-      0 * repo.notify(_, _)
-      0 * repo.updateFeatures(_, _)
-      result == Readiness.Ready
-  }
-
-  def "a non-304 redirection exception is a failure that may go away, so our readiness is kept"() {
-    given:
-      def re = new RedirectionException(Response.status(301).build())
-    when:
-      def result = client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> { throw re }
-      0 * repo.notify(*_)
-      1 * repo.readiness >> Readiness.Ready
-      result == Readiness.Ready
-      !client.stopped
-  }
-
-  // ---------------------------------------------------------------------------
-  // ETag handling
-  // ---------------------------------------------------------------------------
-
-  def "etag from response is sent as if-none-match on the next poll"() {
-    given:
-      def firstResponse = build(200, [], ['etag': 'abc123'])
-      def secondResponse = build(200)
-    when:
-      client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> firstResponse
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-    when:
-      client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', ['if-none-match': 'abc123']) >> secondResponse
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-  }
-
-  // ---------------------------------------------------------------------------
-  // Cache-Control handling
-  // ---------------------------------------------------------------------------
-
-  def "cache-control max-age header updates the polling interval"() {
-    given:
-      def response = build(200, [], ['cache-control': 'blah, max-age=300'])
-    when:
-      client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> response
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-      0 * _
-      client.pollingInterval == 300
-  }
-
-  def "cache-control max-age of zero does not change the polling interval"() {
-    given:
-      def response = build(200, [], ['cache-control': 'max-age=0'])
-      client = new RestClient(repo, featureService, config, retryer, 60)
-    when:
-      client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> response
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-      0 * _
-      client.pollingInterval == 60
-  }
-
-  // ---------------------------------------------------------------------------
-  // contextChange
-  // ---------------------------------------------------------------------------
-
-  def "contextChange stores context header and sha then polls with them"() {
-    given:
-      def response = build()
-    when:
-      def result = client.contextChange('user-context', 'sha123').get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, 'sha123', ['x-featurehub': 'user-context']) >> response
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-      0 * _
-      result == Readiness.Ready
-  }
-
-  def "contextChange with a null header does not send x-featurehub"() {
-    given:
-      def response = build()
-    when:
-      client.contextChange(null, 'sha123').get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, 'sha123', [:]) >> response
-      1 * repo.updateFeatures([], "polling")
-      1 * repo.readiness >> Readiness.Ready
-      0 * _
-  }
-
-  // ---------------------------------------------------------------------------
-  // needsContextChange
-  // ---------------------------------------------------------------------------
-
-  def "needsContextChange returns true when etag is null (never polled)"() {
-    expect:
-      client.needsContextChange('any-header', 'sha') == true
-  }
-
-  def "needsContextChange returns true when repository is not Ready"() {
-    given:
-      client.setEtag('abc123')
-    when:
-      def result = client.needsContextChange('header', 'sha')
-    then:
-      1 * repo.readiness >> Readiness.NotReady
-      result == true
-  }
-
-  def "needsContextChange returns true in server-eval mode when context header differs from last sent"() {
-    given:
-      client.setEtag('abc123')
-      // xFeaturehubHeader is null — any non-null header counts as a change
-    when:
-      def result = client.needsContextChange('new-header', 'sha')
-    then:
-      1 * repo.readiness >> Readiness.Ready
-      result == true
-  }
-
-  def "needsContextChange returns false in server-eval mode when context header is unchanged"() {
-    given:
-      // prime xFeaturehubHeader and etag via a real contextChange + poll
-      def response = build(200, [], ['etag': 'abc123'])
-      config.apiKeys() >> apiKeys
-      featureService.getFeatureStates(_, _, _) >> response
-      repo.readiness >> Readiness.Ready
-      client.contextChange('same-header', 'sha').get()
-    when:
-      def result = client.needsContextChange('same-header', 'sha')
-    then:
-      result == false
-  }
-
-  def "needsContextChange returns false in client-eval mode regardless of context header"() {
-    given:
-      def clientEvalConfig = Mock(FeatureHubConfig)
-      clientEvalConfig.isServerEvaluation() >> false
-      clientEvalConfig.apiKeys() >> apiKeys
-      def clientEvalClient = new RestClient(repo, featureService, clientEvalConfig, retryer, 0)
-      clientEvalClient.setEtag('abc123')
-    when:
-      def result = clientEvalClient.needsContextChange('any-header', 'sha')
-    then:
-      1 * repo.readiness >> Readiness.Ready
-      result == false
-  }
-
-  def "needsContextChange ignores the contextSha parameter"() {
-    given:
-      // prime xFeaturehubHeader to 'header' and set etag so ready state is established
-      def response = build(200, [], ['etag': 'abc123'])
-      config.apiKeys() >> apiKeys
-      featureService.getFeatureStates(_, _, _) >> response
-      repo.readiness >> Readiness.Ready
-      client.contextChange('header', 'sha-A').get()
-    when: "called with two different sha values but the same header"
-      def result1 = client.needsContextChange('header', 'sha-A')
-      def result2 = client.needsContextChange('header', 'sha-B')
-    then:
-      // sha is irrelevant — same header means no context change needed
-      !result1
-      !result2
-  }
-
-  def "a pointless request once we have features stops the client but leaves us ready"() {
-    given:
-      repo.readiness >> Readiness.Ready
-    when:
-      def result = client.poll().get()
-    then:
-      1 * config.apiKeys() >> apiKeys
-      1 * featureService.getFeatureStates(apiKeys, '0', [:]) >> build(403)
-      0 * repo.notify(SSEResultState.FAILURE, _)
-      client.stopped
-      result == Readiness.Ready
   }
 }

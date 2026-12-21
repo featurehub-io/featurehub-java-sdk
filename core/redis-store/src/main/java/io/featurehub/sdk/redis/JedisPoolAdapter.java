@@ -52,7 +52,7 @@ class JedisPoolAdapter implements RedisStoreAdapter {
       String[] newValues = computeNew.apply(new String[]{currentData, currentSha});
       if (newValues == null) {
         jedis.unwatch();
-        return false;
+        return true;
       }
 
       Transaction tx = jedis.multi();

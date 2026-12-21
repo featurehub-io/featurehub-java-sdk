@@ -49,7 +49,7 @@ class LocalYamlFeatureStoreSpec extends YamlSpecBase {
         fs[0].key == 'myFlag' &&
         fs[0].type == FeatureValueType.BOOLEAN &&
         fs[0].value == Boolean.TRUE &&
-        fs[0].version == 1L &&
+        fs[0].version == 0L &&
         fs[0].l == false
       }, 'local-yaml-store')
   }
@@ -174,5 +174,41 @@ class LocalYamlFeatureStoreSpec extends YamlSpecBase {
       new LocalYamlFeatureStore(config)
     then:
       0 * internalRepo.updateFeatures(_, _)
+  }
+
+  def "yaml-ids: a feature's id is a UUID beginning with the first 8 hex digits of SHA-256 of its key"() {
+    expect:
+      LocalYamlFeatureStore.keyToId(key).toString().startsWith(id)
+    where:
+      key            | id
+      'my-feature'   | 'fe6e9d24'
+      'alpha'        | '8ed3f6ad'
+      'kwong-pastry' | '51a62218'
+  }
+
+  def "a whole-number float in the file is a whole number"() {
+    given:
+      def f = yamlWith('whole.yaml', "flagValues:\n  abu-chicken-kwong: 3.0\n")
+    when:
+      new LocalYamlFeatureStore(config, f.absolutePath)
+    then:
+      1 * internalRepo.updateFeatures({ List<FeatureState> fs ->
+        fs[0].type == FeatureValueType.NUMBER && fs[0].value.toString() == '3'
+      }, 'local-yaml-store')
+  }
+
+  def "a value that can't be turned into JSON has no value"() {
+    given:
+      def f = yamlWith('cfg.yaml', "flagValues:\n  omu: {shop: 'omu&co'}\n")
+      def failing = Mock(io.featurehub.javascript.JavascriptObjectMapper)
+      def repo = Mock(io.featurehub.client.InternalFeatureRepository)
+      def cfg = Mock(FeatureHubConfig)
+      cfg.getInternalRepository() >> repo
+      repo.getJsonObjectMapper() >> failing
+      failing.writeValueAsString(_) >> { throw new RuntimeException("no") }
+    when:
+      new LocalYamlFeatureStore(cfg, f.absolutePath)
+    then:
+      1 * repo.updateFeatures({ List<FeatureState> fs -> fs[0].type == FeatureValueType.JSON && fs[0].value == null }, 'local-yaml-store')
   }
 }

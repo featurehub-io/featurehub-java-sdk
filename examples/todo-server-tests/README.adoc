@@ -1,0 +1,24 @@
+= Todo server tests
+
+The end to end tests every FeatureHub SDK's todo server is checked with (the FeatureHub SDK docs'
+`specs/todo-server-tests.yaml`), written with this SDK. They change features through FeatureHub with the Test API
+(`TestClient.updateFeature`), wait until this SDK's own client sees each change, and then check the todo server
+(in any language) shows it.
+
+They need a running FeatureHub, with the features the todo servers use (`FEATURE_TITLE_TO_UPPERCASE`,
+`FEATURE_STRING`, `FEATURE_NUMBER` and `FEATURE_JSON`), and a todo server. Without `FEATUREHUB_EDGE_URL` they are
+skipped, so they never run in a normal build.
+
+[source,bash]
+----
+export FEATUREHUB_EDGE_URL=http://localhost:8085
+export FEATUREHUB_CLIENT_API_KEY=6c7f2a3e-1b4d-4f8a-9e2c-5d0b7a1c3f9e/abc123def456
+export APP_SERVER_URL=http://localhost:8099   # the default
+
+mvn test -Dgroups=todo-api          # the todo server's scenarios
+mvn test -Dgroups=featurehub-only   # the Test API and locking, FeatureHub only
+----
+
+Their own client streams unless `FEATUREHUB_CONNECT_INTERVAL` is set, when it polls, and the wait for each change is
+longer. With `FEATUREHUB_SNAPSHOT_URL` (e.g. `http://localhost:8099/features`) it reads the features from the todo
+server instead (`EdgeFeatureHubConfig.forFeaturesUrl`), so each change has to pass through the todo server first.

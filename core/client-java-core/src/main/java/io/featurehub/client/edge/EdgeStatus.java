@@ -13,12 +13,12 @@ public final class EdgeStatus {
   }
 
   /**
-   * @return true if the status means retrying will never change it, so we must permanently stop: the api key doesn't
-   * exist (400, 404) or we aren't allowed in (401, 403, which is often a wrong url). Anything else (429, a 5xx and so
-   * on) may well go away.
+   * @return true if the status means retrying will never change it, so we must permanently stop: every 4xx, 429
+   * included (featurehub-protocol.yaml featurehub_edge: the key is rejected). Anything else (a 5xx, a 1xx or 3xx...)
+   * may well go away.
    */
   public static boolean requestsArePointless(int status) {
-    return isApiKeyNotFound(status) || isNotPermitted(status);
+    return status >= 400 && status < 500;
   }
 
   /**

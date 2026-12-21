@@ -196,17 +196,82 @@ class LocalYamlValueInterceptorSpec extends YamlSpecBase {
       listResult.value == '["p","q"]'
   }
 
-  def "JSON type: string value is passed through internalRepository mapper"() {
+  def "JSON type: a string is taken as the JSON text it holds, as it is"() {
     given:
       def f = tempDir.resolve('json-str.yaml').toFile()
-      f.text = "flagValues:\n  s: hello\n"
+      f.text = "flagValues:\n  s: '[\"tofu\", \"char-siu\"]'\n  t: hello\n"
       def i = interceptor(f.absolutePath)
     when:
-      def result = matchTyped(i, 's', FeatureValueType.JSON)
+      def array = matchTyped(i, 's', FeatureValueType.JSON)
+      def text = matchTyped(i, 't', FeatureValueType.JSON)
     then:
-      1 * jsonMapper.readMapValue('hello') >> [] // can be anything, just not null
-      1 * jsonMapper.writeValueAsString('hello') >> '"hello"'
-      result.value == '"hello"'
+      0 * jsonMapper._
+      array.value == '["tofu", "char-siu"]'
+      text.value == 'hello'
+  }
+
+  def "interceptor-unknown-key: a key in the file with no feature is never matched, an interceptor never creates a flag"() {
+    given:
+      def f = tempDir.resolve('no-feature.yaml').toFile()
+      f.text = "flagValues:\n  juad: true\n"
+    expect:
+      interceptor(f.absolutePath).getValue('juad', internalRepo, null) == null
+  }
+
+  def "yaml_numbers: a whole-number float is read as an integer, so it is \"1\" as a string"() {
+    given:
+      def f = tempDir.resolve('whole.yaml').toFile()
+      f.text = "flagValues:\n  one: 1.0\n  half: 1.5\n  nested: {fwend: 2.0}\n"
+      def i = interceptor(f.absolutePath)
+    expect:
+      matchTyped(i, 'one', FeatureValueType.STRING).value == '1'
+      matchTyped(i, 'half', FeatureValueType.STRING).value == '1.5'
+      YamlLoader.normalise([fwend: 2.0d]) == [fwend: 2L]
+  }
+
+  def "a malformed file, or one whose top level isn't a map, gives no values"() {
+    given:
+      def f = tempDir.resolve('bad.yaml').toFile()
+      f.text = content
+    expect:
+      match(interceptor(f.absolutePath), 'ling') == null
+    where:
+      content << ["flagValues: [ling: {", "- ling\n- orm\n", "flagValues: ling\n", ""]
+  }
+
+  def "the FEATUREHUB_LOCAL_YAML setting is trimmed, and an empty one is ignored"() {
+    given:
+      def f = tempDir.resolve('from-env.yaml').toFile()
+      f.text = "flagValues:\n  kornaphat: true\n"
+    when:
+      System.setProperty(YamlLoader.ENV_VAR, "  ${f.absolutePath}  ")
+    then:
+      YamlLoader.resolve(null) == f
+    when:
+      System.setProperty(YamlLoader.ENV_VAR, "   ")
+    then:
+      YamlLoader.resolve(null) == new File(YamlLoader.DEFAULT_FILE)
+      YamlLoader.resolve("orm.yaml") == new File("orm.yaml")
+    cleanup:
+      System.clearProperty(YamlLoader.ENV_VAR)
+  }
+
+  def "a change in the file's size, modification time or type is noticed when checked"() {
+    given:
+      def f = tempDir.resolve('checked.yaml').toFile()
+      f.text = "flagValues:\n  sirilak: false\n"
+      def i = interceptor(f.absolutePath)
+    when: "the same size, but a new modification time"
+      f.text = "flagValues:\n  sirilak: true!\n".replace("!", "")
+      f.setLastModified(f.lastModified() + 2000)
+      i.checkForChanges()
+    then:
+      match(i, 'sirilak').value == Boolean.TRUE
+    when: "removed"
+      f.delete()
+      i.checkForChanges()
+    then:
+      match(i, 'sirilak') == null
   }
 
   // --- End type-aware tests ---
@@ -248,12 +313,12 @@ class LocalYamlValueInterceptorSpec extends YamlSpecBase {
       def yamlFile = tempDir.resolve('watched.yaml').toFile()
       yamlFile.text = "flagValues:\n  watchedFlag: false\n"
       def i = interceptor(yamlFile.absolutePath, true)
-      // macOS WatchService polls at 2–10 s intervals, so use a generous timeout
-      def watchConditions = new spock.util.concurrent.PollingConditions(timeout: 15, initialDelay: 0.5, delay: 0.5)
+      def watchConditions = new spock.util.concurrent.PollingConditions(timeout: 5, initialDelay: 0.1, delay: 0.1)
     expect:
       match(i, 'watchedFlag').value == Boolean.FALSE
     when:
-      yamlFile.text = "flagValues:\n  watchedFlag: true\n"
+      yamlFile.text = "flagValues:\n  watchedFlag: true, keep silent\n".replace(", keep silent", "")
+      yamlFile.setLastModified(yamlFile.lastModified() + 2000) // file times can be as coarse as a second
     then:
       watchConditions.eventually {
         assert match(i, 'watchedFlag').value == Boolean.TRUE
@@ -270,8 +335,7 @@ class LocalYamlValueInterceptorSpec extends YamlSpecBase {
     when:
       i.close()
     then:
-      i.watchThread == null
-      i.watchService == null
+      i.watcher == null
   }
 
   def "close() is safe to call when not watching"() {

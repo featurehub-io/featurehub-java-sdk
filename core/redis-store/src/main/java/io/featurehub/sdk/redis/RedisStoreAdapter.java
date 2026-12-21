@@ -37,10 +37,10 @@ interface RedisStoreAdapter {
    *
    * @param dataKey       the key that stores the JSON array of FeatureState objects
    * @param shaKey        the key that stores the SHA256 digest
-   * @param computeNew    called with the current (dataValue, shaValue) — may return {@code null}
-   *                      to abort; otherwise returns the new (dataValue, shaValue) to store
-   * @return {@code true} if the write succeeded, {@code false} if it was aborted (WATCH
-   *         contention or the compute function returned {@code null})
+   * @param computeNew    called with the current (dataValue, shaValue) — returns {@code null}
+   *                      when there is nothing to write; otherwise the new (dataValue, shaValue)
+   * @return {@code true} if it is done (written, or nothing to write), {@code false} if another
+   *         process wrote in between (WATCH contention) and it should be tried again
    */
   boolean watchedUpdate(
       @NotNull String dataKey,

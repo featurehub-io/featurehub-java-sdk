@@ -3,14 +3,20 @@ package io.featurehub.client.jersey;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.edge.BlockingStreamEdgeService;
+import io.featurehub.client.edge.EdgeRequest;
 import io.featurehub.client.edge.EdgeRetryService;
+import io.featurehub.client.edge.StreamingConnectionTracker;
 import io.featurehub.client.utils.SdkVersion;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.client.Client;
 import javax.ws.rs.client.ClientBuilder;
+import javax.ws.rs.client.ClientRequestContext;
+import javax.ws.rs.client.ClientResponseContext;
+import javax.ws.rs.client.ClientResponseFilter;
 import javax.ws.rs.client.Invocation;
 import javax.ws.rs.client.ResponseProcessingException;
 import javax.ws.rs.client.WebTarget;
+import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import org.glassfish.jersey.client.ClientProperties;
 import org.glassfish.jersey.jackson.JacksonFeature;
@@ -22,6 +28,8 @@ import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -29,11 +37,13 @@ import java.util.function.Consumer;
  */
 public class JerseySSEClient extends BlockingStreamEdgeService {
   private static final Logger log = LoggerFactory.getLogger(JerseySSEClient.class);
+  private static final String SDK = "Java-Jersey2";
   private final Client client;
-  private final WebTarget target;
   private Consumer<EventInput> notify;
-  // the context and last event id of the connection this thread is making, for the no-arg makeEventSource()
-  private final ThreadLocal<String[]> connecting = new ThreadLocal<>();
+  // the connection this thread is making, for makeEventSource()
+  private final ThreadLocal<StreamingConnectionTracker.Connection<Stream>> connecting = new ThreadLocal<>();
+  // or, when asked by openStream(header, lastEventId), its context and last event id
+  private final ThreadLocal<String[]> connectingWith = new ThreadLocal<>();
 
   public JerseySSEClient(@Nullable InternalFeatureRepository repository, @NotNull FeatureHubConfig config,
                          @NotNull EdgeRetryService retryer) {
@@ -41,14 +51,35 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
 
     client = ClientBuilder.newBuilder()
       .register(JacksonFeature.class)
-      .register(SseFeature.class).build();
+      .register(SseFeature.class)
+      .register(new EventStreamFilter()).build();
 
     client.property(ClientProperties.CONNECT_TIMEOUT, retryer.getServerConnectTimeoutMs());
     client.property(ClientProperties.READ_TIMEOUT, retryer.getServerReadTimeoutMs());
 
     log.trace("client set connect timeout to {} and read timeout to {}", retryer.getServerConnectTimeoutMs(), retryer.getServerReadTimeoutMs());
+  }
 
-    target = makeEventSourceTarget(client, config.getRealtimeUrl());
+  /**
+   * A 200 with no Content-Type is the stream, so Jersey is told it is one; one with another type (e.g. a gateway's
+   * HTML page) is a failed connection, temporary like a network error
+   * (featurehub-protocol.yaml streaming.connection_errors.not_an_event_stream).
+   */
+  static final class EventStreamFilter implements ClientResponseFilter {
+    @Override
+    public void filter(ClientRequestContext request, ClientResponseContext response) throws IOException {
+      if (response.getStatus() != 200) {
+        return;
+      }
+
+      final String type = response.getHeaderString("Content-Type");
+
+      if (type == null || type.trim().isEmpty()) {
+        response.getHeaders().putSingle("Content-Type", SseFeature.SERVER_SENT_EVENTS);
+      } else if (!MediaType.valueOf(type).isCompatible(SseFeature.SERVER_SENT_EVENTS_TYPE)) {
+        throw new IOException("FeatureHub Edge answered with " + type + ", not an event stream");
+      }
+    }
   }
 
   @NotNull
@@ -63,19 +94,27 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
    * @param lastEventId - the last event id received for this context, if any
    */
   protected EventInput makeEventSource(@Nullable String header, @Nullable String lastEventId) {
-    Invocation.Builder request = target.request();
+    final StreamingConnectionTracker.Connection<Stream> connection = connecting.get();
+    final String url = connection == null ? EdgeRequest.streamingUrl(config, "0") : streamingUrl(connection);
+    Invocation.Builder request = makeEventSourceTarget(client, url).request();
 
-    if (header != null) {
-      request = request.header("x-featurehub", header);
+    if (connection != null) {
+      for (Map.Entry<String, String> h : streamingHeaders(connection, SdkVersion.sdkVersionHeader(SDK)).entrySet()) {
+        request = request.header(h.getKey(), h.getValue());
+      }
+    } else {
+      if (header != null) {
+        request = request.header("x-featurehub", header);
+      }
+
+      if (lastEventId != null) {
+        request = request.header("Last-Event-ID", lastEventId);
+      }
+
+      request = request.header("X-SDK", SdkVersion.sdkVersionHeader(SDK));
     }
 
-    if (lastEventId != null) {
-      request = request.header("Last-Event-ID", lastEventId);
-    }
-
-    request = request.header("X-SDK", SdkVersion.sdkVersionHeader("Java-Jersey2"));
-
-    log.trace("[featurehub-sdk] connecting to {}", config.getRealtimeUrl());
+    log.trace("[featurehub-sdk] connecting to {}", url);
 
     return request.get(EventInput.class);
   }
@@ -88,18 +127,35 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
    */
   @Deprecated
   protected EventInput makeEventSource() {
-    final String[] connection = connecting.get();
-    return makeEventSource(connection == null ? null : connection[0], connection == null ? null : connection[1]);
+    final StreamingConnectionTracker.Connection<Stream> connection = connecting.get();
+
+    if (connection != null) {
+      return makeEventSource(connection.getHeader(), connection.getLastEventId());
+    }
+
+    final String[] with = connectingWith.get();
+    return makeEventSource(with == null ? null : with[0], with == null ? null : with[1]);
   }
 
   @Override
-  protected @NotNull Stream openStream(@Nullable String header, @Nullable String lastEventId) {
-    connecting.set(new String[] {header, lastEventId});
+  protected @NotNull Stream openStream(@NotNull StreamingConnectionTracker.Connection<Stream> connection) {
+    connecting.set(connection);
 
     try {
       return new EventInputStream(makeEventSource());
     } finally {
       connecting.remove();
+    }
+  }
+
+  @Override
+  protected @NotNull Stream openStream(@Nullable String header, @Nullable String lastEventId) {
+    connectingWith.set(new String[] {header, lastEventId});
+
+    try {
+      return new EventInputStream(makeEventSource());
+    } finally {
+      connectingWith.remove();
     }
   }
 

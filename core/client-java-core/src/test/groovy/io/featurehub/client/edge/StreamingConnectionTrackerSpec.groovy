@@ -3,6 +3,7 @@ package io.featurehub.client.edge
 import io.featurehub.client.FeatureHubConfig
 import io.featurehub.client.InternalFeatureRepository
 import io.featurehub.client.Readiness
+import io.featurehub.javascript.Jackson2ObjectMapper
 import io.featurehub.sse.model.SSEResultState
 import spock.lang.Specification
 
@@ -14,14 +15,16 @@ class StreamingConnectionTrackerSpec extends Specification {
   EdgeRetryService retryer
   EdgeReconnector reconnector
   StreamingConnectionTracker<String> tracker
+  long shortMs = 0
 
   def setup() {
     repository = Mock(InternalFeatureRepository)
     config = Mock(FeatureHubConfig)
     retryer = Mock(EdgeRetryService)
     reconnector = Mock(EdgeReconnector)
-    // any stream that has opened counts as having worked, one that never opened never does
-    tracker = new StreamingConnectionTracker<>(repository, config, retryer, { 0L } as java.util.function.LongSupplier)
+    repository.getJsonObjectMapper() >> new Jackson2ObjectMapper()
+    // no connection is short unless a test says so
+    tracker = new StreamingConnectionTracker<>(repository, config, retryer, { shortMs } as java.util.function.LongSupplier)
   }
 
   def "a client evaluated context never waits, it only claims a connection if there isn't one"() {
@@ -90,7 +93,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       tracker.claim(true) != null
   }
 
-  def "only a 400, 401, 403 or 404 means retrying is pointless"() {
+  def "streaming-statuses: every 4xx means retrying is pointless, a 5xx, 1xx or 3xx is retried"() {
     given:
       config.isServerEvaluation() >> true
       def connection = tracker.claim(false)
@@ -102,10 +105,13 @@ class StreamingConnectionTrackerSpec extends Specification {
       status | state
       400    | EdgeConnectionState.API_KEY_NOT_FOUND
       404    | EdgeConnectionState.API_KEY_NOT_FOUND
-      401    | EdgeConnectionState.FAILURE
-      403    | EdgeConnectionState.FAILURE
-      429    | EdgeConnectionState.CONNECTION_FAILURE
+      401    | EdgeConnectionState.API_KEY_NOT_FOUND
+      403    | EdgeConnectionState.API_KEY_NOT_FOUND
+      429    | EdgeConnectionState.API_KEY_NOT_FOUND
       503    | EdgeConnectionState.CONNECTION_FAILURE
+      500    | EdgeConnectionState.CONNECTION_FAILURE
+      101    | EdgeConnectionState.CONNECTION_FAILURE
+      302    | EdgeConnectionState.CONNECTION_FAILURE
   }
 
   def "once the retryer stops, those waiting are told we have failed"() {
@@ -196,30 +202,32 @@ class StreamingConnectionTrackerSpec extends Specification {
     return resumed
   }
 
-  def "a resumed stream that worked without sending features still resets the retryer's backoff when it is lost"() {
-    given: "a resumed stream the server is up to date with, which stays open long enough to count as working"
+  def "a quiet stream that ends without a bye ended with an error, resumed or not"() {
+    given: "a resumed stream the server is up to date with, which then drops"
       config.isServerEvaluation() >> true
       def connection = resumedConnection()
       connection.opened()
     when:
       tracker.connectionLost(connection, 0, reconnector)
     then:
-      1 * retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector)
-    then:
-      1 * retryer.edgeResult(EdgeConnectionState.SERVER_WAS_DISCONNECTED, reconnector)
+      0 * retryer.edgeResult(EdgeConnectionState.SUCCESS, _)
+      1 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
   }
 
-  def "a stream that already reported its features doesn't report success again when it is lost"() {
+  def "a stream that already reported it works doesn't report success again when it is lost"() {
     given:
       config.isServerEvaluation() >> true
       retryer.fromValue("features") >> SSEResultState.FEATURES
       def connection = tracker.claim(false)
+    when:
       tracker.process(connection, reconnector, "features", "1", "data")
+    then:
+      1 * retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector)
     when:
       tracker.connectionLost(connection, 0, reconnector)
     then:
       0 * retryer.edgeResult(EdgeConnectionState.SUCCESS, _)
-      1 * retryer.edgeResult(EdgeConnectionState.SERVER_WAS_DISCONNECTED, reconnector)
+      1 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
   }
 
   def "a stream that never worked doesn't reset the backoff"() {
@@ -233,20 +241,24 @@ class StreamingConnectionTrackerSpec extends Specification {
       1 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
   }
 
-  def "resumed streams that stay quiet keep reconnecting straight away, however many there are in a row"() {
-    given: "an up to date client behind something that drops idle connections"
+  def "bye-ends-cleanly: resumed streams that stay quiet and end with a bye reconnect cleanly, however many in a row"() {
+    given: "an up to date client whose streams Edge evicts"
       config.isServerEvaluation() >> true
+      retryer.fromValue("bye") >> SSEResultState.BYE
       def connection = resumedConnection()
     when:
       6.times {
         connection.opened()
+        tracker.process(connection, reconnector, "bye", null, null)
         tracker.connectionLost(connection, 0, reconnector)
         connection = tracker.claim(true)
       }
     then:
       6 * retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector)
-      6 * retryer.edgeResult(EdgeConnectionState.SERVER_WAS_DISCONNECTED, reconnector)
+      6 * retryer.edgeResult(EdgeConnectionState.SERVER_SAID_BYE, reconnector)
       0 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, _)
+    and: "the bye has no id, so the last event id is kept"
+      connection.lastEventId == "1"
   }
 
   def "a stream that isn't resumed and sends nothing never worked, however long it stays open"() {
@@ -476,20 +488,155 @@ class StreamingConnectionTrackerSpec extends Specification {
       tracker.claim(true).lastEventId == null
   }
 
-  def "a stream that isn't resumed and sends only an ack and a bye never worked"() {
-    given: "e.g. a proxy or misbehaving Edge that never sends our features"
+  def "attempt-reset: an ack and a bye show the connection works, so it ends cleanly"() {
+    given:
       config.isServerEvaluation() >> true
       retryer.fromValue("ack") >> SSEResultState.ACK
       retryer.fromValue("bye") >> SSEResultState.BYE
       def connection = tracker.claim(false)
       connection.opened()
-      tracker.process(connection, reconnector, "ack", null, null)
-      tracker.process(connection, reconnector, "bye", null, null)
     when:
+      tracker.process(connection, reconnector, "ack", null, '{"status":"discover"}')
+      tracker.process(connection, reconnector, "bye", null, null)
       tracker.connectionLost(connection, 0, reconnector)
-    then: "the backoff isn't reset and grows"
+    then:
+      1 * retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector)
+      1 * retryer.edgeResult(EdgeConnectionState.SERVER_SAID_BYE, reconnector)
+      0 * repository.notify(*_)
+  }
+
+  def "heartbeat: an ack whose data is a JSON string is ignored, and does not fail"() {
+    given:
+      config.isServerEvaluation() >> true
+      retryer.fromValue("ack") >> SSEResultState.ACK
+      def waiting = new CompletableFuture<Readiness>()
+      def connection = tracker.contextChange("userkey=ling", waiting).connection
+    when:
+      def keep = tracker.process(connection, reconnector, "ack", null, '"❤️"')
+    then:
+      keep
+      0 * retryer.convertSSEState(*_)
+      0 * repository.notify(*_)
+      0 * repository.updateFeatures(*_)
+      !waiting.done
+  }
+
+  def "short-connections: a connection that ends within the threshold is a failure, whatever it delivered"() {
+    given:
+      shortMs = 60_000
+      config.isServerEvaluation() >> true
+      retryer.fromValue("features") >> SSEResultState.FEATURES
+      retryer.fromValue("bye") >> SSEResultState.BYE
+      def connection = tracker.claim(false)
+      connection.opened()
+    when: "a cache replays a closed stream: the features, then a bye"
+      tracker.process(connection, reconnector, "features", "1", "data")
+      tracker.process(connection, reconnector, "bye", null, null)
+      tracker.connectionLost(connection, 0, reconnector)
+    then: "its events are still applied, but nothing resets the backoff"
+      1 * retryer.convertSSEState(SSEResultState.FEATURES, "data", repository, _)
       0 * retryer.edgeResult(EdgeConnectionState.SUCCESS, _)
+      0 * retryer.edgeResult(EdgeConnectionState.SERVER_SAID_BYE, _)
       1 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
+  }
+
+  def "short-connections: a reset earned within the threshold is made once the connection has lasted it"() {
+    given:
+      shortMs = 60_000
+      config.isServerEvaluation() >> true
+      retryer.fromValue("ack") >> SSEResultState.ACK
+      retryer.fromValue("bye") >> SSEResultState.BYE
+      def connection = tracker.claim(false)
+      connection.opened()
+    when: "an event arrives within the threshold"
+      tracker.process(connection, reconnector, "ack", null, null)
+    then:
+      0 * retryer.edgeResult(*_)
+    when: "the threshold passes and Edge says bye"
+      shortMs = 0
+      tracker.process(connection, reconnector, "bye", null, null)
+      tracker.connectionLost(connection, 0, reconnector)
+    then:
+      1 * retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector)
+    then:
+      1 * retryer.edgeResult(EdgeConnectionState.SERVER_SAID_BYE, reconnector)
+  }
+
+  def "short-connections: a connection lost after the threshold makes the reset it earned before the failure"() {
+    given:
+      shortMs = 60_000
+      config.isServerEvaluation() >> true
+      retryer.fromValue("ack") >> SSEResultState.ACK
+      def connection = tracker.claim(false)
+      connection.opened()
+      tracker.process(connection, reconnector, "ack", null, null)
+    when:
+      shortMs = 0
+      tracker.connectionLost(connection, 0, reconnector)
+    then:
+      1 * retryer.edgeResult(EdgeConnectionState.SUCCESS, reconnector)
+    then:
+      1 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
+  }
+
+  def "edge-stale: a config with an edge.stale key, whatever its value, marks the environment stale and stops without failing"() {
+    given:
+      config.isServerEvaluation() >> true
+      retryer.fromValue("config") >> SSEResultState.CONFIG
+      def stopped = false
+      retryer.isStopped() >> { stopped }
+      def connection = tracker.claim(false)
+    when:
+      def keep = tracker.process(connection, reconnector, "config", null, data)
+      tracker.connectionLost(connection, 0, reconnector)
+    then:
+      !keep
+      1 * retryer.edgeConfigInfo(data) >> { stopped = true }
+      1 * repository.markEnvironmentStale()
+      0 * repository.notify(*_)
+      tracker.claim(true) == null
+    where:
+      data << ['{"edge.stale": true}', '{"edge.stale": false}', '{"edge.stale": null}']
+  }
+
+  def "a config without an edge.stale key, or that is not a JSON object, is ignored"() {
+    given:
+      config.isServerEvaluation() >> true
+      retryer.fromValue("config") >> SSEResultState.CONFIG
+      def connection = tracker.claim(false)
+    when:
+      def keep = tracker.process(connection, reconnector, "config", null, data)
+    then:
+      keep
+      0 * retryer.edgeConfigInfo(_)
+      0 * repository.markEnvironmentStale()
+    where:
+      data << ['{"edge.fresh": true}', '"edge.stale"', '["edge.stale"]']
+  }
+
+  def "stopping-for-good: once features have arrived, a 4xx is still a failure (Stale, not Failed, in the repository)"() {
+    given:
+      config.isServerEvaluation() >> false
+      def stopped = false
+      retryer.isStopped() >> { stopped }
+      repository.getReadiness() >> Readiness.Ready
+      def connection = tracker.claim(false)
+    when:
+      tracker.connectionLost(connection, 401, reconnector)
+    then:
+      1 * retryer.edgeResult(EdgeConnectionState.API_KEY_NOT_FOUND, reconnector) >> { stopped = true }
+      1 * repository.notify(SSEResultState.FAILURE, "streaming")
+  }
+
+  def "a new context's connection carries its contextSha, and no Last-Event-ID"() {
+    given:
+      config.isServerEvaluation() >> true
+      resumedConnection()
+    when:
+      def connection = tracker.contextChange("userkey=orm", "sha-orm", new CompletableFuture<Readiness>()).connection
+    then:
+      connection.contextSha == "sha-orm"
+      connection.lastEventId == null
   }
 
   def "an error applying an event has the client drop the connection, after which those waiting are released"() {

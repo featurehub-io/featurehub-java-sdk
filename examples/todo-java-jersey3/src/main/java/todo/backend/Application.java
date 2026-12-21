@@ -14,6 +14,7 @@ import org.glassfish.jersey.server.ResourceConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import todo.backend.resources.FeatureAnalyticsFilter;
+import todo.backend.resources.FeaturesResource;
 import todo.backend.resources.HealthResource;
 import todo.backend.resources.LocalExceptionMapper;
 import todo.backend.resources.TodoResource;
@@ -40,6 +41,7 @@ public class Application {
     ResourceConfig config = new ResourceConfig(
       TodoResource.class,
       HealthResource.class,
+      FeaturesResource.class,
       LocalExceptionMapper.class,
       FeatureAnalyticsFilter.class)
       .register(new AbstractBinder() {

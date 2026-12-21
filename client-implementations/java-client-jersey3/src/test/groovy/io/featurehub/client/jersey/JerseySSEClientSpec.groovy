@@ -110,8 +110,10 @@ class JerseySSEClientSpec extends Specification {
       def future = config.newContext().build()
     then:
       future.get(5, java.util.concurrent.TimeUnit.SECONDS)
-      new PollingConditions(timeout: 10).eventually { assert config.repository.readiness == Readiness.Failed }
+      new PollingConditions(timeout: 10).eventually { assert config.repository.environmentStale }
       edge.stopped
+      !config.repository.connectionFailed // stale is not a failure
+      config.repository.readiness == Readiness.NotReady // no features ever arrived
   }
 
   def "the last event id is preserved across reconnects and cleared when the server evaluated context changes"() {
@@ -479,8 +481,9 @@ class JerseySSEClientSpec extends Specification {
       status | state
       404    | io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND
       400    | io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND
-      401    | io.featurehub.client.edge.EdgeConnectionState.FAILURE // often a wrong url
-      403    | io.featurehub.client.edge.EdgeConnectionState.FAILURE
+      401    | io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND // every 4xx
+      403    | io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND
+      429    | io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND
   }
 
   def "a failure we will retry doesn't mark us as failed, even if we never had features"() {
@@ -499,7 +502,7 @@ class JerseySSEClientSpec extends Specification {
       failure << [
         new java.net.ConnectException("refused"),
         new WebApplicationException(Response.status(503).build()),
-        new WebApplicationException(Response.status(429).build())
+        new WebApplicationException(Response.status(502).build())
       ]
   }
 
@@ -610,7 +613,7 @@ class JerseySSEClientSpec extends Specification {
       0 * executor.shutdownNow()
   }
 
-  def "a resumed stream that is quiet until our read timeout, or until the server drops it, reconnects straight away"() {
+  def "a resumed stream that is quiet until our read timeout, or until the server drops it, ended with an error"() {
     given: "a first connection that sends features and is closed, then a resumed one the server sends nothing on"
       def submitted = []
       def lastEventIds = []
@@ -653,8 +656,8 @@ class JerseySSEClientSpec extends Specification {
       submitted[1].run()
     then:
       lastEventIds == [null, "5"]
-      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
-      0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
+      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
+      0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
       client.config.repository.readiness == Readiness.Ready
     where:
       serverDrops << [false, true] // otherwise our read times out
@@ -783,7 +786,7 @@ class JerseySSEClientSpec extends Specification {
     }
   }
 
-  def "client errors that may go away, such as too many requests, back off and retry rather than stopping"() {
+  def "streaming-statuses: every 4xx, too many requests included, stops for good"() {
     given:
       def submitted = []
       def retryer = Mock(EdgeRetryService)
@@ -792,8 +795,8 @@ class JerseySSEClientSpec extends Specification {
       def future = client.contextChange("userkey=fred", "1")
       submitted[0].run()
     then:
-      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
-      0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND, client)
+      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND, client)
+      0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
       future.done
     where:
       status << [429, 408]
@@ -815,7 +818,40 @@ class JerseySSEClientSpec extends Specification {
     where:
       status | state
       404    | io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND
-      401    | io.featurehub.client.edge.EdgeConnectionState.FAILURE
+      401    | io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND
+  }
+
+  def "a 200 that is not an event stream is a failed connection, temporary like a network error"() {
+    given: "e.g. a gateway's HTML page, which the event stream filter rejects"
+      def submitted = []
+      def retryer = Mock(EdgeRetryService)
+      def client = failingClient(submitted, retryer,
+        new jakarta.ws.rs.client.ResponseProcessingException(Response.status(200).build(), "text/html"))
+    when:
+      client.contextChange("userkey=fred", "1")
+      submitted[0].run()
+    then:
+      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
+      0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND, client)
+  }
+
+  def "the event stream filter takes a 200 with no Content-Type as the stream, and rejects any other type"() {
+    given:
+      def filter = new JerseySSEClient.EventStreamFilter()
+      def headers = new jakarta.ws.rs.core.MultivaluedHashMap<String, String>()
+      def response = Mock(jakarta.ws.rs.client.ClientResponseContext)
+      response.getStatus() >> 200
+      response.getHeaders() >> headers
+      response.getHeaderString("Content-Type") >> { headers.getFirst("Content-Type") }
+    when:
+      filter.filter(null, response)
+    then:
+      headers.getFirst("Content-Type") == "text/event-stream"
+    when:
+      headers.putSingle("Content-Type", "text/html")
+      filter.filter(null, response)
+    then:
+      thrown(IOException)
   }
 
   def "while the retryer is backing off, a poll or context build does not connect early"() {
@@ -885,7 +921,7 @@ class JerseySSEClientSpec extends Specification {
       polled.done
   }
 
-  def "if a working stream times out while idle, we reconnect straight away rather than backing off"() {
+  def "if a working stream times out while idle, it ended with an error and is backed off"() {
     given: "a connection that has sent us something, then times out"
       def submitted = []
       def events = [
@@ -905,8 +941,8 @@ class JerseySSEClientSpec extends Specification {
       client.contextChange("userkey=fred", "1")
       submitted[0].run()
     then:
-      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
-      0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
+      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
+      0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
   }
 
   def "if a stream fails straight away before it has sent us anything, we back off"() {
@@ -955,7 +991,7 @@ class JerseySSEClientSpec extends Specification {
       future.done
   }
 
-  def "if the server closes the connection after sending something, we reconnect straight away"() {
+  def "if the server closes the connection after sending something without a bye, it is a failure"() {
     given:
       def submitted = []
       def closed = false
@@ -978,7 +1014,7 @@ class JerseySSEClientSpec extends Specification {
       client.contextChange("userkey=fred", "1")
       submitted[0].run()
     then:
-      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
+      1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
   }
 
   def "a refused or unresolvable connection is recognised even when Jersey wraps it, so we back off as a connection failure"() {

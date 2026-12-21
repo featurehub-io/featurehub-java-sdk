@@ -11,12 +11,14 @@ import io.featurehub.sse.model.SSEResultState;
 import io.featurehub.strategies.matchers.MatcherRegistry;
 import io.featurehub.strategies.percentage.PercentageMumurCalculator;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.jetbrains.annotations.NotNull;
@@ -46,9 +48,16 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private final Map<String, FeatureStateBase<?>> features = new ConcurrentHashMap<>();
   private final Map<UUID, FeatureStateBase<?>> featuresById = new ConcurrentHashMap<>();
   @NotNull private ExecutorService executor;
-  private boolean hasReceivedInitialState = false;
-  private Readiness readiness = Readiness.NotReady;
-  private final List<Callback<Readiness>> readinessListeners = new ArrayList<>();
+  // has a full set of features ever been received? Guarded by stateLock.
+  private volatile boolean hasReceivedInitialState = false;
+  private volatile Readiness readiness = Readiness.NotReady;
+  // featurehub-protocol.yaml repository.connection_failed and environment_stale, each set once. Guarded by stateLock.
+  private volatile boolean connectionFailed = false;
+  private volatile boolean environmentStale = false;
+  // readiness and the connection flags change together, and their broadcasts must keep the order they happened in
+  private final Object stateLock = new Object();
+  private final List<Callback<Readiness>> readinessListeners = new CopyOnWriteArrayList<>();
+  private final List<Callback<ConnectionEvent>> connectionEventListeners = new CopyOnWriteArrayList<>();
   private final List<Callback<FeatureRepository>> newStateAvailableHandlers = new ArrayList<>();
   private final List<Callback<FeatureState<?>>> featureUpdateHandlers = new ArrayList<>();
   private final List<FeatureValueInterceptorHolder> featureValueInterceptors = new ArrayList<>();
@@ -154,25 +163,117 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     return new Callback<>(usageHandlers, callback);
   }
 
+  /**
+   * featurehub-protocol.yaml repository.notifications: a bye changes nothing (the connection is being re-established
+   * and the features held are still the latest known), a failure means the connection has stopped for good.
+   */
   @Override
   public void notify(@NotNull SSEResultState state, @NotNull String source) {
-    log.trace("received state {}", state);
-    try {
-      switch (state) {
-        case ACK:
-        case BYE:
-        case DELETE_FEATURE:
-        case FEATURE:
-        case FEATURES:
-          break;
-        case FAILURE:
-          readiness = Readiness.Failed;
-          broadcastReadyness();
-          break;
-      }
-    } catch (Exception e) {
-      log.error("Unable to process state `{}`", state, e);
+    log.trace("received state {} from {}", state, source);
+
+    if (state == SSEResultState.FAILURE) {
+      connectionFailed(source);
     }
+  }
+
+  /**
+   * repository.connection_failed: raised once. Before any full set readiness is Failed (final), after one it goes
+   * from Ready to Stale (or stays Stale) and the last features keep being evaluated.
+   */
+  private void connectionFailed(@NotNull String source) {
+    final Readiness changedTo;
+
+    synchronized (stateLock) {
+      if (connectionFailed) {
+        return;
+      }
+
+      connectionFailed = true;
+      changedTo = changeReadinessLocked(hasReceivedInitialState ?
+        (readiness == Readiness.Ready ? Readiness.Stale : readiness) :
+        (readiness == Readiness.NotReady ? Readiness.Failed : readiness));
+    }
+
+    log.warn("[featurehub-sdk] the connection to FeatureHub ({}) has failed for good, {}", source,
+      hasReceivedInitialState ? "the last features received will keep being used" : "no features were received");
+
+    broadcast(changedTo, ConnectionEvent.ConnectionFailed);
+  }
+
+  @Override
+  public void markEnvironmentStale() {
+    final Readiness changedTo;
+
+    synchronized (stateLock) {
+      if (environmentStale) {
+        return;
+      }
+
+      environmentStale = true;
+      // with no features ever received, readiness is unchanged
+      changedTo = changeReadinessLocked(readiness == Readiness.Ready ? Readiness.Stale : readiness);
+    }
+
+    log.warn("[featurehub-sdk] FeatureHub says this environment is stale: its features will not be updated again, " +
+      "the last features received will keep being used");
+
+    broadcast(changedTo, ConnectionEvent.EnvironmentStale);
+  }
+
+  @Override
+  public void contextChanging() {
+    final Readiness changedTo;
+
+    synchronized (stateLock) {
+      // never NotReady: the old features are still held and evaluated until the new context's arrive
+      changedTo = changeReadinessLocked(readiness == Readiness.Ready ? Readiness.Stale : readiness);
+    }
+
+    broadcast(changedTo, null);
+  }
+
+  /**
+   * @return the new readiness if it changed, otherwise null. Must hold stateLock.
+   */
+  private @Nullable Readiness changeReadinessLocked(@NotNull Readiness newReadiness) {
+    if (newReadiness == readiness) {
+      return null;
+    }
+
+    readiness = newReadiness;
+    return newReadiness;
+  }
+
+  @Override
+  public boolean isConnectionFailed() {
+    return connectionFailed;
+  }
+
+  @Override
+  public boolean isEnvironmentStale() {
+    return environmentStale;
+  }
+
+  @Override
+  public @NotNull RepositoryEventHandler addConnectionEventListener(@NotNull Consumer<ConnectionEvent> listener) {
+    final Callback<ConnectionEvent> callback = new Callback<>(connectionEventListeners, listener);
+
+    // a listener added late is told at once, connection failed before environment stale
+    final boolean failed = connectionFailed;
+    final boolean stale = environmentStale;
+
+    if (failed || stale) {
+      execute(() -> {
+        if (failed) {
+          tell(listener, ConnectionEvent.ConnectionFailed);
+        }
+        if (stale) {
+          tell(listener, ConnectionEvent.EnvironmentStale);
+        }
+      });
+    }
+
+    return callback;
   }
 
   @Override
@@ -181,22 +282,86 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     updateFeatures(features, false, source);
   }
 
+  /**
+   * A full set (featurehub-protocol.yaml repository.notifications.features): each feature is applied by the update
+   * rule, every held feature not in the set is removed (keys code has only asked for are kept), and readiness becomes
+   * Ready unless the connection has failed or the environment is stale. Readiness is only broadcast when it changes.
+   */
   @Override
   public void updateFeatures(
       List<io.featurehub.sse.model.FeatureState> states, boolean force, @NotNull String source) {
-    log.trace("received {} features from {}", features.size(), source);
-    states.forEach(s -> updateFeatureInternal(s, force, source));
+    if (states == null) {
+      // not a full set, so nothing is applied or removed and readiness doesn't change
+      log.error("[featurehub-sdk] ignoring a set of features from {} that is not a list", source);
+      return;
+    }
+
+    log.trace("received {} features from {}", states.size(), source);
+
+    final boolean initial = !hasReceivedInitialState;
+    boolean changed = false;
+    final Set<String> keys = new HashSet<>();
+
+    for (io.featurehub.sse.model.FeatureState fs : states) {
+      // an invalid feature is not applied, and its key counts as not in the set
+      if (validFeature(fs, source)) {
+        keys.add(fs.getKey());
+        changed = updateFeatureInternal(fs, force, source) || changed;
+      }
+    }
+
+    // the features this set no longer has have been removed (a feature only asked for by code has no state, and is
+    // kept)
+    for (FeatureStateBase<?> holder : new ArrayList<>(features.values())) {
+      final io.featurehub.sse.model.FeatureState held = holder.feature.fs;
+      if (held != null && !keys.contains(holder.feature.key)) {
+        removeFeature(holder, held);
+        changed = true;
+      }
+    }
+
     rawUpdateFeatureListeners.forEach(l -> execute(() -> l.updateFeatures(states, source)));
 
-    if (!hasReceivedInitialState) {
+    final Readiness changedTo;
+
+    synchronized (stateLock) {
       hasReceivedInitialState = true;
-      readiness = Readiness.Ready;
-      broadcastInitialStateToUsage(states);
-      broadcastReadyness();
-    } else if (readiness != Readiness.Ready) {
-      readiness = Readiness.Ready;
-      broadcastReadyness();
+
+      // once the connection has failed or the environment is stale nothing will bring the features up to date, so
+      // they are applied but readiness stays Stale. Failed is final.
+      if (readiness == Readiness.Failed) {
+        changedTo = null;
+      } else if (connectionFailed || environmentStale) {
+        changedTo = changeReadinessLocked(Readiness.Stale);
+      } else {
+        changedTo = changeReadinessLocked(Readiness.Ready);
+      }
     }
+
+    if (initial) {
+      broadcastInitialStateToUsage(states);
+    } else if (changed) {
+      broadcastNewFeatureStateAvailable();
+    }
+
+    broadcast(changedTo, null);
+  }
+
+  /**
+   * featurehub-protocol.yaml encoding.feature_state.required_fields: a feature without a key, a version or a type is
+   * invalid and skipped.
+   */
+  private boolean validFeature(@Nullable io.featurehub.sse.model.FeatureState fs, @NotNull String source) {
+    if (fs == null || fs.getKey() == null || fs.getVersion() == null || fs.getType() == null) {
+      log.warn("[featurehub-sdk] ignoring an invalid feature (no key, version or type) from {}: {}", source, fs);
+      return false;
+    }
+
+    return true;
+  }
+
+  private void broadcastNewFeatureStateAvailable() {
+    newStateAvailableHandlers.forEach((handler) -> execute(() -> handler.callback.accept(this)));
   }
 
   protected void broadcastInitialStateToUsage(List<io.featurehub.sse.model.FeatureState> states) {
@@ -243,21 +408,30 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   }
 
   @Override
-  public void repositoryNotReady() {
-    readiness = Readiness.NotReady;
-    broadcastReadyness();
-  }
-
-  @Override
   public void close() {
     log.info("featurehub repository closing");
     extendedFeatureValueInterceptors.forEach(ExtendedFeatureValueInterceptor::close);
     rawUpdateFeatureListeners.forEach(RawUpdateFeatureListener::close);
     features.clear();
 
-    readiness = Readiness.NotReady;
-    readinessListeners.forEach(rl -> rl.callback.accept(readiness));
+    // the features are cleared: Ready goes to Stale then NotReady, never straight to NotReady
+    final List<Readiness> changes = new ArrayList<>();
+
+    synchronized (stateLock) {
+      if (readiness == Readiness.Ready) {
+        changes.add(Readiness.Stale);
+      }
+
+      if (readiness != Readiness.NotReady) {
+        changes.add(Readiness.NotReady);
+      }
+
+      readiness = Readiness.NotReady;
+    }
+
+    changes.forEach(r -> readinessListeners.forEach(rl -> tell(rl.callback, r)));
     readinessListeners.clear();
+    connectionEventListeners.clear();
 
     executor.shutdownNow();
 
@@ -276,10 +450,35 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     return callback;
   }
 
-  private void broadcastReadyness() {
-    log.trace("broadcasting readiness {} listener count {}", readiness, readinessListeners.size());
-    if (!executor.isShutdown()) {
-      readinessListeners.forEach((rl) -> executor.execute(() -> rl.callback.accept(readiness)));
+  /**
+   * Tells the listeners, in one task so they keep their order: the readiness change first (if any), then the
+   * connection event (if any), so a listener told the event can rely on readiness having already changed
+   * (featurehub-protocol.yaml repository.connection_events.order).
+   */
+  private void broadcast(@Nullable Readiness changedTo, @Nullable ConnectionEvent event) {
+    if (changedTo == null && event == null) {
+      return;
+    }
+
+    log.trace("broadcasting readiness {} and connection event {}", changedTo, event);
+
+    execute(() -> {
+      if (changedTo != null) {
+        readinessListeners.forEach(rl -> tell(rl.callback, changedTo));
+      }
+
+      if (event != null) {
+        connectionEventListeners.forEach(cl -> tell(cl.callback, event));
+      }
+    });
+  }
+
+  // a listener that throws is logged, and the others are still told
+  private <T> void tell(@NotNull Consumer<T> listener, @NotNull T value) {
+    try {
+      listener.accept(value);
+    } catch (Exception e) {
+      log.error("[featurehub-sdk] a listener failed when told {}", value, e);
     }
   }
 
@@ -288,15 +487,29 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       @NotNull io.featurehub.sse.model.FeatureState readValue, @NotNull String source) {
     log.trace("received delete feature {} from {}", readValue.getKey(), source);
 
-    final FeatureStateBase<?> holder = features.remove(readValue.getKey());
-    if (readValue.getId() != null) {
-      featuresById.remove(readValue.getId());
+    if (readValue.getKey() == null) {
+      return;
     }
+
+    final FeatureStateBase<?> holder = features.get(readValue.getKey());
+
     if (holder != null) {
-      holder.setFeatureState(null);
-      broadcastFeatureUpdatedListeners(holder);
+      removeFeature(holder, holder.feature.fs);
+      broadcastNewFeatureStateAvailable();
     }
+
     rawUpdateFeatureListeners.forEach(l -> execute(() -> l.deleteFeature(readValue, source)));
+  }
+
+  private void removeFeature(@NotNull FeatureStateBase<?> holder, @Nullable io.featurehub.sse.model.FeatureState held) {
+    features.remove(holder.feature.key, holder);
+
+    if (held != null && held.getId() != null) {
+      featuresById.remove(held.getId());
+    }
+
+    holder.setFeatureState(null);
+    broadcastFeatureUpdatedListeners(holder);
   }
 
   @Override
@@ -322,9 +535,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   @Override
   public boolean updateFeature(
       @NotNull io.featurehub.sse.model.FeatureState featureState, @NotNull String source) {
-    boolean changed = updateFeatureInternal(featureState, false, source);
-    rawUpdateFeatureListeners.forEach(l -> execute(() -> l.updateFeature(featureState, source)));
-    return changed;
+    return updateFeature(featureState, false, source);
   }
 
   @Override
@@ -333,8 +544,18 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       boolean force,
       @NotNull String source) {
     log.trace("received update feature {} from {}", featureState.getKey(), source);
+
+    if (!validFeature(featureState, source)) {
+      return false;
+    }
+
     boolean changed = updateFeatureInternal(featureState, force, source);
     rawUpdateFeatureListeners.forEach(l -> execute(() -> l.updateFeature(featureState, source)));
+
+    if (changed && hasReceivedInitialState) {
+      broadcastNewFeatureStateAvailable();
+    }
+
     return changed;
   }
 
@@ -348,22 +569,30 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
       features.put(featureState.getKey(), holder);
     } else if (holder.feature.fs != null && !force) {
-      long existingVersion =
-          holder.feature.fs.getVersion() == null ? -1 : holder.feature.fs.getVersion();
+      // featurehub-protocol.yaml repository.update_rule: reject it if the held one has a higher version, or the same
+      // version and the same value, v, id and type. A server evaluated feature changes its value (and v) without a
+      // version change when the context changes, and a stored or local feature may differ in id or type.
+      final io.featurehub.sse.model.FeatureState held = holder.feature.fs;
+      long existingVersion = held.getVersion() == null ? -1 : held.getVersion();
       long newVersion = featureState.getVersion() == null ? -1 : featureState.getVersion();
       if (existingVersion > newVersion
           || (newVersion == existingVersion
-              && !FeatureStateUtils.changed(
-                  holder.feature.fs.getValue(), featureState.getValue()))) {
-        // if the old existingVersion is newer, or they are the same existingVersion and the value
-        // hasn't changed.
-        // it can change with server side evaluation based on user data
+              && !FeatureStateUtils.changed(held.getValue(), featureState.getValue())
+              && Objects.equals(held.getV(), featureState.getV())
+              && Objects.equals(held.getId(), featureState.getId())
+              && held.getType() == featureState.getType())) {
         return false;
+      }
+
+      if (held.getId() != null && !held.getId().equals(featureState.getId())) {
+        featuresById.remove(held.getId());
       }
     }
 
     holder.setFeatureState(featureState);
-    featuresById.put(featureState.getId(), holder);
+    if (featureState.getId() != null) {
+      featuresById.put(featureState.getId(), holder);
+    }
 
     if (hasReceivedInitialState) {
       broadcastFeatureUpdatedListeners(holder);
@@ -412,8 +641,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
   @Override
   public void repositoryEmpty() {
-    readiness = Readiness.Ready;
-    broadcastReadyness();
+    updateFeatures(new ArrayList<>(), "empty");
   }
 
   @Override
@@ -446,7 +674,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     }
 
     return ExtendedFeatureValueInterceptor.ValueMatch.fromOld(
-        findIntercept(featureState != null && featureState.getL(), key));
+        findIntercept(featureState != null && Boolean.TRUE.equals(featureState.getL()), key));
   }
 
   @Override

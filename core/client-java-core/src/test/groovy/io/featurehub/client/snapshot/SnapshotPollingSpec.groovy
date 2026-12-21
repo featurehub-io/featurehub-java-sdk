@@ -1,0 +1,161 @@
+package io.featurehub.client.snapshot
+
+import io.featurehub.client.InternalFeatureRepository
+import io.featurehub.client.Readiness
+import io.featurehub.javascript.Jackson2ObjectMapper
+import io.featurehub.sse.model.SSEResultState
+import spock.lang.Specification
+
+import java.time.Duration
+
+/** feature-snapshot-protocol.yaml client */
+class SnapshotPollingSpec extends Specification {
+  InternalFeatureRepository repo = Mock()
+  static String body = '{"sha":"s1","features":[{"id":"00000000-0000-4000-8000-00000000000a","key":"ling","l":false,"version":2,"type":"BOOLEAN","value":true}]}'
+
+  def setup() {
+    repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
+  }
+
+  SnapshotPolling polling(boolean sendContext = true, String url = 'https://my.app/api/features?app=web', Map headers = [:]) {
+    new SnapshotPolling(repo, url, sendContext, headers, Duration.ofSeconds(30))
+  }
+
+  def "the url: its own parameters, then the context's, a list repeated, a context name replacing the url's"() {
+    expect:
+      SnapshotPolling.url('https://my.app/api/features?app=web', [userkey: ['fred'], country: ['nz'], tags: ['a', 'b']]) ==
+        'https://my.app/api/features?app=web&userkey=fred&country=nz&tags=a&tags=b'
+      SnapshotPolling.url('https://my.app/features?country=au&app=web', [country: ['nz']]) ==
+        'https://my.app/features?app=web&country=nz'
+      SnapshotPolling.url('https://my.app/features', [:]) == 'https://my.app/features'
+      SnapshotPolling.url('https://my.app/features', [shop: ['omu&co'], name: ['กรณ์นภัส']]) ==
+        'https://my.app/features?shop=omu%26co&name=%E0%B8%81%E0%B8%A3%E0%B8%93%E0%B9%8C%E0%B8%99%E0%B8%A0%E0%B8%B1%E0%B8%AA'
+  }
+
+  def "the context comes from the x-featurehub header, and is only sent with sendContext"() {
+    given:
+      def sending = polling(true)
+      def notSending = polling(false)
+    when:
+      sending.contextChange('country=nz,userkey=fred')
+      notSending.contextChange('country=nz,userkey=fred')
+    then:
+      sending.request().url == 'https://my.app/api/features?app=web&country=nz&userkey=fred'
+      notSending.request().url == 'https://my.app/api/features?app=web'
+      SnapshotPolling.attributes('shop=a%26b%2Cc%20d') == [shop: ['a&b', 'c d']]
+  }
+
+  def "a 200 is loaded as a full set and its ETag sent next time; a custom If-None-Match gives way to it"() {
+    given:
+      def p = polling(true, 'https://my.app/features', ['If-None-Match': '"mine"', 'X-Gateway': 'orm'])
+      def first = p.request()
+    when:
+      p.response(first, 200, '"e1"', body)
+    then:
+      first.headers['If-None-Match'] == '"mine"'
+      first.headers['Accept'] == 'application/json'
+      1 * repo.updateFeatures({ it*.key == ['ling'] }, 'featurehub-edge')
+      p.request().headers['If-None-Match'] == '"e1"'
+      p.request().headers['X-Gateway'] == 'orm'
+  }
+
+  def "without an ETag header, the snapshot's sha in quotes is the ETag"() {
+    given:
+      def p = polling()
+      def req = p.request()
+    when:
+      p.response(req, 200, null, body)
+    then:
+      p.request().headers['If-None-Match'] == '"s1"'
+  }
+
+  def "client-no-sha: with neither, no ETag is kept and none is sent"() {
+    given:
+      def p = polling()
+      def req = p.request()
+    when:
+      p.response(req, 200, null, '[]')
+    then:
+      1 * repo.updateFeatures([], 'featurehub-edge')
+      !p.request().headers.containsKey('If-None-Match')
+  }
+
+  def "client-if-none-match-per-url: after a context change the first request carries no If-None-Match"() {
+    given:
+      def p = polling()
+      p.contextChange('userkey=ling')
+      p.response(p.request(), 200, '"e1"', body)
+    when:
+      p.contextChange('userkey=orm')
+    then:
+      !p.request().headers.containsKey('If-None-Match')
+  }
+
+  def "client-discards-stale-context: a response that arrives after the context changed is not loaded"() {
+    given:
+      def p = polling()
+      p.contextChange('userkey=ling')
+      def req = p.request()
+    when:
+      p.contextChange('userkey=orm')
+      p.response(req, 200, '"e1"', body)
+    then:
+      0 * repo.updateFeatures(*_)
+      p.etag == null
+  }
+
+  def "client-rejection: 4xx except 429 stops polling for good and notifies failure"() {
+    given:
+      def p = polling()
+    when:
+      p.response(p.request(), status, null, null)
+    then:
+      1 * repo.notify(SSEResultState.FAILURE, _)
+      p.stopped
+      p.request() == null
+    where:
+      status << [401, 408, 404, 400]
+  }
+
+  def "client-retry: 5xx and 429 change nothing, and the next poll can succeed"() {
+    given:
+      def p = polling()
+    when:
+      p.response(p.request(), status, null, 'oops')
+    then:
+      0 * repo.notify(*_)
+      0 * repo.updateFeatures(*_)
+      !p.stopped
+    when:
+      p.response(p.request(), 200, null, body)
+    then:
+      1 * repo.updateFeatures(_, 'featurehub-edge')
+    where:
+      status << [500, 429, 503]
+  }
+
+  def "a 200 that isn't a snapshot is an error, and nothing is loaded"() {
+    given:
+      def p = polling()
+    when:
+      p.response(p.request(), 200, '"e1"', '<html>keep silent</html>')
+    then:
+      thrown(SnapshotFormatException)
+      0 * repo.updateFeatures(*_)
+      p.etag == null
+  }
+
+  def "a context change is needed until features arrive, and for a new context when sending it"() {
+    given:
+      def p = polling()
+      repo.getReadiness() >> Readiness.Ready
+    expect:
+      p.needsContextChange(null)
+    when:
+      p.contextChange('userkey=ling')
+      p.response(p.request(), 200, '"e1"', body)
+    then:
+      !p.needsContextChange('userkey=ling')
+      p.needsContextChange('userkey=orm')
+  }
+}

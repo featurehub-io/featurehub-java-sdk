@@ -52,33 +52,29 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
 
     try {
       Request.Builder reqBuilder;
+      final String url = streamingUrl(connection);
 
       try {
-        reqBuilder = new Request.Builder().url(this.config.getRealtimeUrl());
+        reqBuilder = new Request.Builder().url(url);
       } catch (IllegalArgumentException e) {
-        // a malformed realtime url, which every connection uses, so retrying won't fix it
-        log.error("[featurehub-sdk] cannot connect to {}", this.config.getRealtimeUrl(), e);
+        // a malformed url, which every connection uses, so retrying won't fix it
+        log.error("[featurehub-sdk] cannot connect to {}", url, e);
         connections.abandon(connection);
         return;
       }
 
       try {
-        if (connection.getHeader() != null) {
-          reqBuilder = reqBuilder.addHeader("x-featurehub", connection.getHeader());
-        }
-
-        if (connection.getLastEventId() != null) {
-          reqBuilder = reqBuilder.addHeader("Last-Event-ID", connection.getLastEventId());
+        for (java.util.Map.Entry<String, String> header :
+            streamingHeaders(connection, SdkVersion.sdkVersionHeader("Java-OKHTTP-SSE")).entrySet()) {
+          reqBuilder = reqBuilder.header(header.getKey(), header.getValue());
         }
       } catch (IllegalArgumentException e) {
         // okhttp won't send this context's header (e.g. an attribute name it can't put in a header). Retrying won't
         // fix it, but another context may well connect, so we don't give up for good.
-        log.error("[featurehub-sdk] cannot connect to {} with this context", this.config.getRealtimeUrl(), e);
+        log.error("[featurehub-sdk] cannot connect to {} with this context", url, e);
         connections.rejected(connection);
         return;
       }
-
-      reqBuilder.addHeader("X-SDK", SdkVersion.sdkVersionHeader("Java-OKHTTP-SSE"));
 
       Request request = buildRequest(reqBuilder);
 
@@ -117,7 +113,10 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
                     @Nullable Response response) {
                   // a superseded connection includes the failure caused by cancelling the connection on a context
                   // change, which must not trigger a reconnect as the context change has already made a new connection
-                  if (connections.connectionLost(connection, response == null ? 0 : response.code(), connector)) {
+                  // a 200 that is not text/event-stream (OKHttp fails it) is a failed connection, temporary like a
+                  // network error, so it must not carry its 200 as if it were a status Edge rejected us with
+                  final int status = response == null || response.isSuccessful() ? 0 : response.code();
+                  if (connections.connectionLost(connection, status, connector)) {
                     log.trace("[featurehub-sdk] failed to connect to {} - {}", config.baseUrl(), response, t);
                   } else {
                     log.trace("[featurehub-sdk] superseded connection failed, ignoring", t);
@@ -175,6 +174,7 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
       if (eventSourceFactory == null) {
         client = withTimeouts(
           buildOkHttpClientBuilder(retryer)
+                .addInterceptor(SSEClient::noContentTypeIsTheStream)
                 .eventListener(
                     new EventListener() {
                       @Override
@@ -198,6 +198,27 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
     }
 
     return factory.newEventSource(request, listener);
+  }
+
+  /**
+   * A 200 with no Content-Type is the stream (featurehub-protocol.yaml streaming.connection_errors.not_an_event_stream),
+   * but OKHttp only reads a text/event-stream body as one, so we give it that type. Only one with another type is a
+   * failed connection.
+   */
+  static @NotNull Response noContentTypeIsTheStream(@NotNull Interceptor.Chain chain) throws IOException {
+    final Response response = chain.proceed(chain.request());
+    final ResponseBody body = response.body();
+
+    if (response.code() != 200 || body == null || response.header("Content-Type") != null) {
+      return response;
+    }
+
+    final MediaType eventStream = MediaType.get("text/event-stream");
+
+    return response.newBuilder()
+      .header("Content-Type", eventStream.toString())
+      .body(ResponseBody.create(eventStream, body.contentLength(), body.source()))
+      .build();
   }
 
   /**

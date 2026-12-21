@@ -48,7 +48,7 @@ class UnifiedJedisAdapter implements RedisStoreAdapter {
 
     String[] newValues = computeNew.apply(new String[]{currentData, currentSha});
     if (newValues == null) {
-      return false;
+      return true;
     }
 
     jedis.set(dataKey, newValues[0]);

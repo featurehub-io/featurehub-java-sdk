@@ -39,17 +39,18 @@ public class Conversion {
     }
 
     if (type == FeatureValueType.JSON) {
+      // a string is taken as the JSON text it holds; anything else is turned into JSON text
+      // (feature-store.yaml yaml.interceptor.converts_to_the_feature_type)
       if (value instanceof String) {
-        try {
-          // is it JSON already? if so, return it as such
-          repository.getJsonObjectMapper().readMapValue(value.toString());
-          return value;
-        } catch (Exception e) {
-          // ignore
-        }
+        return value;
       }
 
-      return repository.getJsonObjectMapper().writeValueAsString(value);
+      try {
+        return repository.getJsonObjectMapper().writeValueAsString(value);
+      } catch (Exception e) {
+        log.debug("Cannot convert '{}' to JSON for key '{}'", value, key);
+        return null;
+      }
     }
 
     // Unknown type — return primitives as-is (Number as BigDecimal), objects as JSON

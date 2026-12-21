@@ -134,7 +134,7 @@
               <output>${project.basedir}/target/generated-sources/api</output>
               <apiPackage>io.featurehub.sse.api</apiPackage>
               <modelPackage>io.featurehub.sse.model</modelPackage>
-              <inputSpec>https://api.dev.featurehub.io/edge/1.1.5.yaml</inputSpec>
+              <inputSpec>https://api.dev.featurehub.io/edge/1.1.10.yaml</inputSpec>
               <generatorName>jersey3-api</generatorName>
               <generateApis>true</generateApis>
               <generateModels>true</generateModels>

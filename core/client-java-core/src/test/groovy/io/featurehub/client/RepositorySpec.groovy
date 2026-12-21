@@ -173,7 +173,7 @@ class RepositorySpec extends Specification {
       repo.getFeat(Fruit.banana).getJson(BananaSample).sample == 12
   }
 
-  def "failure changes readiness to failure"() {
+  def "a failure after features makes readiness stale, not failed"() {
     given: "i have features"
       def features = [
         fs().key('banana').value(false).type(FeatureValueType.BOOLEAN),
@@ -189,10 +189,11 @@ class RepositorySpec extends Specification {
       def readyness = repo.readyness
     when: "i indicate failure"
       repo.notify(SSEResultState.FAILURE)
-    then: "we swap to not ready"
-      repo.readiness == Readiness.Failed
+    then: "the features are still held, but are no longer being kept up to date"
+      repo.readiness == Readiness.Stale
+      repo.connectionFailed
       readyness == Readiness.Ready
-      statuses == [Readiness.NotReady, Readiness.Ready, Readiness.Failed]
+      statuses == [Readiness.NotReady, Readiness.Ready, Readiness.Stale]
   }
 
   def "ack and bye are ignored"() {

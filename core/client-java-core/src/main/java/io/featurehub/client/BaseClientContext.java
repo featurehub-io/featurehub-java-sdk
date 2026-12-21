@@ -213,15 +213,24 @@ class BaseClientContext implements InternalContext {
   }
 
   @Override
+  /**
+   * rollout-strategies.yaml inputs.context.default_percentage_key: the session if there is one, else the user key; a
+   * list is its values joined with ",". Null if neither is set (or it is empty).
+   */
   public String defaultPercentageKey() {
-    if (attributes.containsKey(SESSION_KEY)) {
-      return attributes.get(SESSION_KEY).get(0);
-    }
-    if (attributes.containsKey(USER_KEY)) {
-      return attributes.get(USER_KEY).get(0);
+    List<String> key = attributes.get(SESSION_KEY);
+
+    if (key == null) {
+      key = attributes.get(USER_KEY);
     }
 
-    return null;
+    if (key == null) {
+      return null;
+    }
+
+    final String joined = key.stream().map(k -> k == null ? "" : k).collect(Collectors.joining(","));
+
+    return joined.isEmpty() ? null : joined;
   }
 
   @Override

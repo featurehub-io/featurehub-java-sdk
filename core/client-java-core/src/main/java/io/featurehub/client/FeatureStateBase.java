@@ -96,7 +96,7 @@ public class FeatureStateBase<K> implements FeatureState<K> {
 
   @Override
   public boolean isLocked() {
-    return feature.fs != null && feature.fs.getL() == Boolean.TRUE;
+    return feature.fs != null && Boolean.TRUE.equals(feature.fs.getL());
   }
 
   @Override

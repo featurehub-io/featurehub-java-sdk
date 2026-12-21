@@ -136,4 +136,9 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
   public long currentInterval() {
     return edgeService.currentInterval();
   }
+
+  @Override
+  public long currentIntervalMs() {
+    return edgeService.currentIntervalMs();
+  }
 }

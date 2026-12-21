@@ -43,7 +43,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
     given:
       inner.isStopped() >> false
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
-      inner.currentInterval() >> 60
+      inner.currentIntervalMs() >> 60000
       def service = serviceWithPreCancelledTimer()
 
     when:
@@ -61,7 +61,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
       inner.isStopped() >> false
       inner.needsContextChange("userkey=fred", _ as String) >> true
       inner.contextChange("userkey=fred", _ as String) >> CompletableFuture.completedFuture(Readiness.Ready)
-      inner.currentInterval() >> 60
+      inner.currentIntervalMs() >> 60000
       def service = serviceWithPreCancelledTimer()
 
     when:
@@ -78,7 +78,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
       def mockTimer = Mock(Timer)
       inner.isStopped() >> false
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
-      inner.currentInterval() >> 60
+      inner.currentIntervalMs() >> 60000
       def service = new ActivePollingDelegateEdgeService(inner, repo) {
         @Override
         protected Timer newTimer() { return mockTimer }
@@ -124,7 +124,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
       def latch = new CountDownLatch(2)
       def pollCount = new AtomicInteger(0)
       inner.isStopped() >> { pollCount.get() >= 2 }
-      inner.currentInterval() >> 0  // schedule immediately so the test doesn't wait
+      inner.currentIntervalMs() >> 1  // schedule (almost) immediately, 0 would mean poll once so the test doesn't wait
       inner.poll() >> {
         pollCount.incrementAndGet()
         latch.countDown()

@@ -1,5 +1,7 @@
 package io.featurehub.client.edge
 
+import io.featurehub.client.FeatureHubEnvironment
+
 import io.featurehub.sse.model.SSEResultState
 import io.featurehub.client.Readiness
 import io.featurehub.client.InternalFeatureRepository
@@ -203,18 +205,61 @@ class EdgeRetryerSpec extends Specification {
       real.close()
   }
 
-  def "the bye backoff defaults to 300ms and can be configured with featurehub.edge.bye-backoff-ms"() {
+  def "the bye backoff defaults to 300ms and can be configured with featurehub.edge.bye-backoff-ms, but not below 100ms"() {
     when:
       def defaulted = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().build()
-      System.setProperty("featurehub.edge.bye-backoff-ms", "50")
+      System.setProperty("featurehub.edge.bye-backoff-ms", "500")
       def configured = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().build()
+      def tooShort = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().withByeBackoffMs(5).build()
     then:
       defaulted.byeBackoffMs == 300
-      configured.byeBackoffMs == 50
+      configured.byeBackoffMs == 500
+      tooShort.byeBackoffMs == 100
     cleanup:
       System.clearProperty("featurehub.edge.bye-backoff-ms")
       defaulted?.close()
       configured?.close()
+      tooShort?.close()
+  }
+
+  def "the SSE read timeout defaults to more than 5 minutes"() {
+    when:
+      def defaulted = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().build()
+    then:
+      defaulted.serverReadTimeoutMs > 300_000
+    cleanup:
+      defaulted?.close()
+  }
+
+  def "the FEATUREHUB_SSE_* variables configure the retryer, and the builder wins over them"() {
+    given:
+      Map<String, String> vars = [
+        FEATUREHUB_SSE_CONNECT_TIMEOUT: '2s', FEATUREHUB_SSE_READ_TIMEOUT: '7m', FEATUREHUB_SSE_INITIAL_RETRY_DELAY: '1500ms',
+        FEATUREHUB_SSE_MAX_RETRY_DELAY: '2m', FEATUREHUB_SSE_BACKOFF_MULTIPLIER: '3']
+      FeatureHubEnvironment.setSource({ vars[it] })
+    when:
+      def configured = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().build()
+      def overridden = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().withMaximumBackoffTimeMs(1000).build()
+    then:
+      configured.serverConnectTimeoutMs == 2000
+      configured.serverReadTimeoutMs == 420_000
+      configured.initialRetryDelayMs == 1500
+      configured.maximumBackoffTimeMs == 120_000
+      configured.newBackoff(10) == 30
+      overridden.maximumBackoffTimeMs == 1000
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+      configured?.close()
+      overridden?.close()
+  }
+
+  def "no backoff is shorter than 100ms, whatever is configured"() {
+    given:
+      def real = new EdgeRetryer(100, 0, 0, 0, 10, 0, 0) {}
+    expect:
+      real.calculateBackoff(0, 0) == 100
+    cleanup:
+      real.close()
   }
 
   def "a subclass using the constructor without a bye backoff still gets the default one"() {
@@ -227,18 +272,16 @@ class EdgeRetryerSpec extends Specification {
       real.close()
   }
 
-  def "a failure event only marks us failed if we never had features"() {
+  def "a failure event is a failure whatever the readiness: the repository decides Failed or Stale"() {
     given:
       def repository = Mock(InternalFeatureRepository)
       repository.getReadiness() >> readiness
     when:
       retryer.convertSSEState(SSEResultState.FAILURE, null, repository, null)
     then:
-      notified * repository.notify(SSEResultState.FAILURE, "streaming")
+      1 * repository.notify(SSEResultState.FAILURE, "streaming")
     where:
-      readiness          | notified
-      Readiness.NotReady | 1
-      Readiness.Ready    | 0
+      readiness << [Readiness.NotReady, Readiness.Ready]
   }
 
   def "a reconnect cancelled after it has started is seen as cancelled on its own thread, and only there"() {

@@ -23,7 +23,9 @@ class ServerEvalContextSpec extends Specification {
       scc.userKey("fred").build().get()
       scc.clear().build().get()
     then: ""
-      2 * repo.repositoryNotReady()
+      2 * repo.contextChanging()
+      _ * repo.isConnectionFailed() >> false
+      _ * repo.isEnvironmentStale() >> false
       2 * edge.contextChange(null, '0') >> {
         def future = new CompletableFuture<>()
         future.complete(scc)

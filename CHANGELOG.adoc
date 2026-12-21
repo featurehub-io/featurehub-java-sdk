@@ -1,5 +1,46 @@
 === Changes
 
+=== 5.2 (core), 4.2 (clients), 1.2 (redis-store and local-yaml)
+This release brings the SDK in line with the FeatureHub SDK specifications, so it behaves as every other FeatureHub
+SDK does.
+
+New:
+
+- `EdgeFeatureHubConfig.fromEnvironment()` reads the standard `FEATUREHUB_*` environment variables (edge URL, API
+  key, connect type and interval, timeouts and retry delays). Values that can't be read are a
+  `FeatureHubValidationException` (or, for the timeouts and retries, a warning). Poll intervals must be 0 or at least
+  5 seconds, and default to 180 seconds.
+- `fhConfig.header(name, value)` adds headers to every request to Edge, and a query string on the edge URL is kept.
+- `Readiness.Stale`: the features are held but may not be current (a server evaluated context is changing, or the
+  connection stopped for good after features arrived). `addConnectionEventListener` says which: `ConnectionFailed` or
+  `EnvironmentStale` (FeatureHub no longer serves the environment, after which the SDK stops asking).
+- The feature snapshot protocol: `FeatureSnapshotStore` and `SnapshotHandler` let a server serve its features to its
+  own clients (`GET /features`), and `EdgeFeatureHubConfig.forFeaturesUrl(url)` reads them, with the OKHttp, Jersey 2
+  and Jersey 3 clients.
+- `TestApi.updateFeature` returns a `FeatureUpdateResult` saying what Edge did, and never throws.
+- Rollout strategies follow version 2.0.0 of the rollout strategy rules, and the SDK sends `sdk_version=2`.
+- The Jersey 3 todo server is the end to end tests' todo server, and `examples/todo-server-tests` are those tests in
+  Java; they run in the `e2e-tests` workflow.
+
+Changed behaviour:
+
+- With no mode chosen, server evaluated keys now stream, as client evaluated keys do.
+- Every 4xx from Edge (including 429) stops the connection for good, and 5xx and network failures are retried with
+  backoff. A stream that ends within 10 seconds counts as a failure, and the SSE read timeout defaults to 6 minutes
+  (it should be longer than 5 minutes, the longest Edge stays quiet).
+- After features have arrived, a connection that fails for good makes readiness `Stale` rather than `Failed`.
+- `TestApiResult.isChanged()` is true for a 200 (as well as a 201), and `isNotChanged()` only for a 202.
+- `Conversion` passes a JSON feature's string value through as it is, rather than quoting it.
+- `LocalYamlFeatureStore` gives features version 0 and ids from a SHA-256 of their key (the same in every SDK), and
+  the interceptor never creates a feature. A whole-number float in the YAML is a whole number.
+- `RedisSessionStore` merges with what other instances wrote (newer versions win), removes deleted features from
+  Redis, and refuses server evaluated keys. Its SHA key is the same in every SDK. A string feature set to the empty
+  string is now written to Redis as `""`; it was left out, so other instances read it as having no value.
+
+Also:
+
+- the `x-featurehub` header and `contextSha` are built exactly as the FeatureHub protocol specifies, so every SDK sends the same values for the same context: keys and values are encoded as JavaScript's `encodeURIComponent` does (a space is `%20`, no longer `+`), and attributes with no value are left out. Edge decodes both forms, so feature evaluation is unchanged; a CDN in front of Edge sees each context's cache key change once.
+
 === 5.0 (core), 4.x (clients) 
 - addition of the environmentId and strategyId (if any) for features from the usage API
 - simplificiation of the polling active/rest so it is more testable, common functionality removed from RestApi clients in each supported platform to make them easier to implement. This is a breaking change in the client/core contract so we have bumped the version. 

@@ -23,8 +23,8 @@ class SSEClientSpec extends Specification {
   UUID envId
   int connectionsMade
   Closure onMakeEventSource
-  // if set, how long a stream must stay open to count as working
-  Long workingMs
+  // the short-connection threshold: no connection is short unless a test says so
+  Long workingMs = 0
 
   def setup() {
     mockEventSource = Mock(EventSource)
@@ -32,7 +32,8 @@ class SSEClientSpec extends Specification {
     repository = Mock(InternalFeatureRepository)
     envId = UUID.randomUUID()
     config = Mock(FeatureHubConfig)
-    config.realtimeUrl >> "http://special"
+    config.baseUrl() >> "http://special"
+    config.apiKey() >> "key"
 
     client = new SSEClient(repository, config, retry) {
       @Override
@@ -57,7 +58,10 @@ class SSEClientSpec extends Specification {
       client.poll()
       esListener.onEvent(mockEventSource, '1', "features", "sausage")
     then:
-      1 * config.getRealtimeUrl() >> "http://localhost"
+      _ * config.baseUrl() >> "http://localhost"
+      _ * config.apiKey() >> "key"
+      _ * config.baseUrlQuery()
+      _ * config.getExtraHeaders()
       1 * retry.fromValue('features') >> SSEResultState.FEATURES // converts the "type" field
       1 * retry.convertSSEState(SSEResultState.FEATURES, "sausage", repository, envId)
       1 * repository.getReadiness() >> Readiness.Ready
@@ -74,7 +78,10 @@ class SSEClientSpec extends Specification {
       esListener.onEvent(mockEventSource, '1', "bye", "sausage")
 
     then:
-      1 * config.getRealtimeUrl() >> "http://localhost"
+      _ * config.baseUrl() >> "http://localhost"
+      _ * config.apiKey() >> "key"
+      _ * config.baseUrlQuery()
+      _ * config.getExtraHeaders()
       1 * retry.convertSSEState(SSEResultState.FEATURES, "sausage", repository,envId)
       1 * retry.convertSSEState(SSEResultState.BYE, "sausage", repository,envId)
       1 * retry.fromValue('features') >> SSEResultState.FEATURES
@@ -94,7 +101,10 @@ class SSEClientSpec extends Specification {
       esListener.onEvent(mockEventSource, '1', "bye", "sausage")
       esListener.onClosed(mockEventSource)
     then:
-      1 * config.getRealtimeUrl() >> "http://localhost"
+      _ * config.baseUrl() >> "http://localhost"
+      _ * config.apiKey() >> "key"
+      _ * config.baseUrlQuery()
+      _ * config.getExtraHeaders()
       1 * retry.convertSSEState(SSEResultState.FEATURES, "sausage", repository,envId)
       1 * retry.convertSSEState(SSEResultState.BYE, "sausage", repository,envId)
       1 * retry.edgeResult(EdgeConnectionState.SUCCESS, client)
@@ -114,10 +124,13 @@ class SSEClientSpec extends Specification {
       esListener.onEvent(mockEventSource, '1', "features", "sausage")
       esListener.onClosed(mockEventSource)
     then:
-      1 * config.getRealtimeUrl() >> "http://localhost"
+      _ * config.baseUrl() >> "http://localhost"
+      _ * config.apiKey() >> "key"
+      _ * config.baseUrlQuery()
+      _ * config.getExtraHeaders()
       1 * retry.convertSSEState(SSEResultState.FEATURES, "sausage", repository,envId)
       1 * retry.edgeResult(EdgeConnectionState.SUCCESS, client)
-      1 * retry.edgeResult(EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
+      1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
       1 * repository.getReadiness() >> Readiness.NotReady
       1 * retry.fromValue('features') >> SSEResultState.FEATURES
       1 * config.getEnvironmentId() >> envId
@@ -132,8 +145,10 @@ class SSEClientSpec extends Specification {
       esListener.onOpen(mockEventSource, response(200))
       esListener.onFailure(mockEventSource, null, null)
     then:
-      1 * config.getRealtimeUrl() >> "http://localhost"
-      2 * config.baseUrl() >> "http://localhost" // used by trace logs
+      _ * config.baseUrl() >> "http://localhost"
+      _ * config.apiKey() >> "key"
+      _ * config.baseUrlQuery()
+      _ * config.getExtraHeaders()
       1 * repository.getReadiness() >> Readiness.NotReady
       1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
       _ * retry.isStopped()
@@ -162,8 +177,8 @@ class SSEClientSpec extends Specification {
       new UnknownHostException("does-not-exist")   | 0
       null                                         | 503
       new IOException("unexpected end of stream")  | 0
-      null                                         | 429 // too many requests may well go away, so don't stop
-      null                                         | 408
+      null                                         | 302
+      null                                         | 200 // a 200 that isn't text/event-stream
   }
 
   def "a failure we will retry doesn't mark us as failed, even if we never had features"() {
@@ -260,7 +275,7 @@ class SSEClientSpec extends Specification {
       realClient.client == null
   }
 
-  def "a failure after the stream has sent us something reconnects immediately"() {
+  def "a stream that drops without a bye after sending us something backs off from the reset it earned"() {
     given:
       retry.fromValue('features') >> SSEResultState.FEATURES
       client.poll()
@@ -269,7 +284,8 @@ class SSEClientSpec extends Specification {
     when:
       esListener.onFailure(mockEventSource, new IOException("dropped"), null)
     then:
-      1 * retry.edgeResult(EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
+      0 * retry.edgeResult(EdgeConnectionState.SUCCESS, client) // made when the features arrived
+      1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
   }
 
   def "a stream that is accepted and then dropped before sending anything backs off rather than reconnecting immediately"() {
@@ -288,7 +304,7 @@ class SSEClientSpec extends Specification {
       ]
   }
 
-  def "a resumed stream that is quiet until our read timeout, or until the server drops it, reconnects straight away"() {
+  def "a resumed stream that is quiet until our read timeout, or until the server drops it, ended with an error"() {
     given: "we have features, and have reconnected with the last event id the server is up to date with"
       retry.fromValue('features') >> SSEResultState.FEATURES
       client.poll()
@@ -296,8 +312,7 @@ class SSEClientSpec extends Specification {
       esListener.onClosed(mockEventSource)
       client.reconnect()
       assert request.header("Last-Event-ID") == "5"
-    and: "the new stream opens, and stays open long enough to count as working while sending nothing"
-      workingMs = 0
+    and: "the new stream opens, and sends nothing"
       esListener.onOpen(mockEventSource, response(200))
     when: "a context is built while it is quiet"
       def built = client.contextChange(null, '0')
@@ -305,9 +320,9 @@ class SSEClientSpec extends Specification {
       built.done
     when:
       lose(esListener)
-    then:
-      1 * retry.edgeResult(EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
-      0 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
+    then: "without a bye it ended with an error, so it is backed off"
+      1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
+      0 * retry.edgeResult(EdgeConnectionState.SUCCESS, client)
     where:
       lose << [
         { EventSourceListener l -> l.onFailure(null, new SocketTimeoutException("timeout"), null) },
@@ -332,8 +347,9 @@ class SSEClientSpec extends Specification {
       1 * retry.edgeResult(EdgeConnectionState.SERVER_SAID_BYE, client)
   }
 
-  def "a stream that isn't resumed and only says bye, without our features, never worked so we back off"() {
-    given:
+  def "short-connections: a stream that says bye within the threshold is a failure, so we back off"() {
+    given: "e.g. a cache replaying a closed stream"
+      workingMs = 60_000
       retry.fromValue('bye') >> SSEResultState.BYE
       client.poll()
       esListener.onOpen(mockEventSource, response(200))
@@ -347,8 +363,9 @@ class SSEClientSpec extends Specification {
       0 * retry.edgeResult(EdgeConnectionState.SERVER_SAID_BYE, _)
   }
 
-  def "a stream that only sends an ack and is then dropped straight away backs off"() {
+  def "short-connections: a stream that only sends an ack and is then dropped straight away backs off"() {
     given:
+      workingMs = 60_000
       retry.fromValue('ack') >> SSEResultState.ACK
       client.poll()
       esListener.onOpen(mockEventSource, response(200))
@@ -403,7 +420,10 @@ class SSEClientSpec extends Specification {
     when: "i change context"
       def future = client.contextChange("header", '0')
     then: "it is done straight away, and the header isn't sent as client side contexts never change the connection"
-      1 * config.getRealtimeUrl() >> "http://localhost"
+      _ * config.baseUrl() >> "http://localhost"
+      _ * config.apiKey() >> "key"
+      _ * config.baseUrlQuery()
+      _ * config.getExtraHeaders()
       1 * config.isServerEvaluation() >> false
       1 * repository.getReadiness() >> Readiness.NotReady
       _ * retry.isStopped()
@@ -601,7 +621,7 @@ class SSEClientSpec extends Specification {
       ]
   }
 
-  def "when the server tells us the api key doesn't exist, we stop retrying and release anyone waiting"() {
+  def "streaming-statuses: when the server rejects us with a #status, we stop retrying and release anyone waiting"() {
     given: "a caller waiting for features"
       config.serverEvaluation >> true
       def future = client.contextChange("header", '0')
@@ -617,10 +637,11 @@ class SSEClientSpec extends Specification {
       future.done
     where:
       status | state
-      401    | EdgeConnectionState.FAILURE // often a wrong url, retrying won't change it
-      403    | EdgeConnectionState.FAILURE
+      401    | EdgeConnectionState.API_KEY_NOT_FOUND // every 4xx: retrying won't change it
+      403    | EdgeConnectionState.API_KEY_NOT_FOUND
       404    | EdgeConnectionState.API_KEY_NOT_FOUND
       400    | EdgeConnectionState.API_KEY_NOT_FOUND
+      429    | EdgeConnectionState.API_KEY_NOT_FOUND
   }
 
   def "a server evaluated context change waits for features from a connection that hasn't sent them yet"() {
@@ -851,7 +872,8 @@ class SSEClientSpec extends Specification {
   def "if okhttp rejects a malformed realtime url, we don't retry, we have failed and never connect again"() {
     given:
       def badConfig = Mock(FeatureHubConfig)
-      badConfig.realtimeUrl >> "not a url"
+      badConfig.baseUrl() >> "not a url"
+      badConfig.apiKey() >> "key"
       badConfig.serverEvaluation >> true
       int made = 0
       def badClient = new SSEClient(repository, badConfig, retry) {
@@ -925,5 +947,64 @@ class SSEClientSpec extends Specification {
       1 * mockEventSource.cancel()
       1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
       future.done
+  }
+
+  def "a connection asks for its contextSha and sdk_version 2, sends the extra headers, never in place of the SDK's own"() {
+    given:
+      config.serverEvaluation >> true
+      config.getExtraHeaders() >> ['X-Gateway': 'chago', 'X-FeatureHub': 'fiona', 'last-event-id': 'tofu']
+    when:
+      client.contextChange("userkey=ling", "sha-ling")
+    then:
+      request.url().toString() == "http://special/features/key?contextSha=sha-ling&sdk_version=2"
+      request.header("X-Gateway") == "chago"
+      request.header("x-featurehub") == "userkey=ling"
+      request.header("Last-Event-ID") == null
+      request.header("X-SDK").startsWith("Java-OKHTTP-SSE")
+  }
+
+  def "edge-stale: a config with edge.stale marks the environment stale and cancels the stream, without failing"() {
+    given:
+      def stopped = false
+      retry.isStopped() >> { stopped }
+      retry.fromValue('config') >> SSEResultState.CONFIG
+      retry.edgeConfigInfo(_) >> { stopped = true }
+      repository.getJsonObjectMapper() >> new io.featurehub.javascript.Jackson2ObjectMapper()
+      client.poll()
+    when:
+      esListener.onEvent(mockEventSource, null, 'config', '{"edge.stale": false}')
+    then:
+      1 * repository.markEnvironmentStale()
+      1 * mockEventSource.cancel()
+      0 * repository.notify(*_)
+  }
+
+  def "a 200 with no Content-Type is read as the stream, but one with another type is not"() {
+    given:
+      def server = new okhttp3.mockwebserver.MockWebServer()
+      server.enqueue(new okhttp3.mockwebserver.MockResponse().setResponseCode(200)
+        .setBody("event: ack\ndata: \"❤️\"\n\n").removeHeader("Content-Type"))
+      def url = server.url("/").toString()
+      def realConfig = Mock(FeatureHubConfig)
+      realConfig.baseUrl() >> url.substring(0, url.length() - 1)
+      realConfig.apiKey() >> "key"
+      def events = new java.util.concurrent.LinkedBlockingQueue<String>()
+      def real = new SSEClient(repository, realConfig, retry) {
+        @Override
+        protected boolean process(io.featurehub.client.edge.StreamingConnectionTracker.Connection<EventSource> connection,
+                                  String type, String id, String data) {
+          events.add(type)
+          return true
+        }
+      }
+      retry.serverConnectTimeoutMs >> 5000
+      retry.serverReadTimeoutMs >> 5000
+    when:
+      real.poll()
+    then:
+      events.poll(5, java.util.concurrent.TimeUnit.SECONDS) == 'ack'
+    cleanup:
+      real.close()
+      server.shutdown()
   }
 }

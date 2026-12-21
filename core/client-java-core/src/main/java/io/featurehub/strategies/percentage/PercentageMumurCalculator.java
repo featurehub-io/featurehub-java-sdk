@@ -3,22 +3,20 @@ package io.featurehub.strategies.percentage;
 import java.nio.charset.StandardCharsets;
 
 public class PercentageMumurCalculator implements PercentageCalculator {
-  private final io.featurehub.strategies.percentage.Murmur3_32HashFunction hashFunction;
+  private final Murmur3_32HashFunction hashFunction;
   public static final int MAX_PERCENTAGE = 1000000;
 
   public PercentageMumurCalculator(int seed) {
-    this.hashFunction = new io.featurehub.strategies.percentage.Murmur3_32HashFunction(seed);
+    this.hashFunction = new Murmur3_32HashFunction(seed);
   }
 
   public PercentageMumurCalculator() {
-    this.hashFunction = new io.featurehub.strategies.percentage.Murmur3_32HashFunction(
-      -1532782654
-    );
+    this.hashFunction = new Murmur3_32HashFunction(0);
   }
 
-  public int determineClientPercentage(String userKey, String id) {
+  public int determineClientPercentage(String percentageKey, String featureId) {
     int hashCode = hashFunction.hashString(
-      (userKey + id), StandardCharsets.UTF_8
+      (percentageKey + featureId), StandardCharsets.UTF_8
     );
 
     double ratio = (double) (hashCode & 0xFFFFFFFFL) / Math.pow(2, 32);
