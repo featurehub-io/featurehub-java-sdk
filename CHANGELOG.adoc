@@ -69,6 +69,8 @@ Also:
 - a timeout or retry delay of more than 24 days is 24 days, rather than a negative number.
 - an invalid feature (no key, version or type) no longer stops snapshots being made.
 - a polling mode chosen again after `closeEdge()` is used. It polled once and stopped.
+- security fixes in dependencies: `common-jacksonv2` uses Jackson 2.21.10 and `common-jacksonv3` Jackson 3.1.10, and the
+  OpenTelemetry adapter is built against OpenTelemetry 1.69.1 (it uses the version your application provides).
 - closing a Jersey `RestClient` or `SnapshotClient` closes the JAX-RS client it made, which was left open with its
   connections. If you override `RestClient.makeClient`, a `FeatureServiceImpl` it returns now has its client closed too.
 - closing an OKHttp `SnapshotClient` no longer shuts down an `OkHttpClient` you gave it.
