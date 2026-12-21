@@ -314,4 +314,29 @@ class EdgeRetryerSpec extends Specification {
       0 * reconnector.reconnect()
       real.stopped
   }
+
+  def "each consecutive failure waits the multiplier times longer than the last, up to the maximum, until one works"() {
+    given: "failures 100ms, 200ms, 400ms and then the 500ms maximum apart"
+      def real = EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().sse().withInitialRetryDelayMs(100)
+        .withBackoffGrowth(2).withMaximumBackoffTimeMs(500).build()
+      def fail = {
+        def reconnected = new java.util.concurrent.CountDownLatch(1)
+        def start = System.nanoTime()
+        real.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, { reconnected.countDown() } as EdgeReconnector)
+        assert reconnected.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        (System.nanoTime() - start).intdiv(1_000_000)
+      }
+    when:
+      def waits = (1..4).collect { fail() }
+      real.edgeResult(EdgeConnectionState.SUCCESS, reconnector)
+      def afterSuccess = fail()
+    then:
+      waits[0] >= 100
+      waits[1] >= 200
+      waits[2] >= 400
+      waits[3] >= 500
+      afterSuccess < 400
+    cleanup:
+      real.close()
+  }
 }

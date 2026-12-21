@@ -46,7 +46,7 @@ public class Conversion {
       }
 
       try {
-        return repository.getJsonObjectMapper().writeValueAsString(value);
+        return JsonText.write(repository.getJsonObjectMapper(), value);
       } catch (Exception e) {
         log.debug("Cannot convert '{}' to JSON for key '{}'", value, key);
         return null;
@@ -56,6 +56,6 @@ public class Conversion {
     // Unknown type — return primitives as-is (Number as BigDecimal), objects as JSON
     if (value instanceof Boolean || value instanceof String) return value;
     if (value instanceof Number) return new BigDecimal(value.toString());
-    return repository.getJsonObjectMapper().writeValueAsString(value);
+    return JsonText.write(repository.getJsonObjectMapper(), value);
   }
 }

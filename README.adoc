@@ -140,7 +140,8 @@ then `FEATUREHUB_CONNECT_INTERVAL` alone chooses active polling, and with neithe
 server evaluated keys alike.
 
 A poll interval (`restActive(Duration.ofSeconds(60))`, or `FEATUREHUB_CONNECT_INTERVAL`) must be 0 or at least 5
-seconds; without one it is 180 seconds. An interval of 0 polls once and never again, which suits short-lived
+seconds; without one it is 180 seconds (your own server's features URL has no default, see
+<<_serving_features_to_your_own_clients>>). An interval of 0 polls once and never again, which suits short-lived
 processes. FeatureHub may ask for a longer interval in its answer, which the SDK then uses.
 
 If FeatureHub tells the SDK the environment is no longer served (a stale environment), it keeps the features it has
@@ -241,7 +242,9 @@ We recommend adding FeatureHub to your heartbeat or liveness check:
 ----
 @RequestMapping("/liveness")
 public String liveness() {
-  if (featureHubConfig.iReady()) {
+  Readiness readiness = featureHubConfig.getReadiness();
+  // Stale still has the features, which keep being evaluated
+  if (readiness == Readiness.Ready || readiness == Readiness.Stale) {
     return "yes";
   }
   log.warn("FeatureHub connection not yet available, reporting not live.");
@@ -250,7 +253,10 @@ public String liveness() {
 ----
 
 This will prevent most services like Application Load Balancers or Kubernetes from routing traffic to your
-server before it has connected to the feature service and is ready.
+server before it has its features. Accept `Stale` as well as `Ready`: if FeatureHub stops serving the environment, or
+the connection fails for good, readiness stays `Stale`, and a check that only accepts `Ready` would have your server
+restarted and lose the features it has. `waitForReady()` succeeds then too, and returns false at once if the connection
+failed before any features arrived.
 
 ==== Listening for readiness changes
 
@@ -1057,8 +1063,8 @@ On construction `RedisSessionStore`:
    changes (meaning another instance wrote new features) the full feature list is re-loaded,
    keeping all instances in sync.
 
-It can't be used with a server evaluated key, whose features belong to one context: it logs an error
-and does nothing (`isConnected()` is false).
+It can't be used with a server evaluated key, whose features belong to one context, nor with a config
+that has no API key, such as one for your own server's features URL: it logs an error and does nothing (`isConnected()` is false).
 
 Redis key layout:
 ----
@@ -1137,6 +1143,10 @@ default:
 FeatureHubConfig fhConfig = EdgeFeatureHubConfig.forFeaturesUrl("https://api.example.com/features");
 fhConfig.restActive(Duration.ofSeconds(30)).init();
 ----
+
+The interval is required, here or in `FEATUREHUB_CONNECT_INTERVAL`: without one it is a
+`FeatureHubValidationException`. `FEATUREHUB_POLLING_REQ_TIMEOUT` and `fhConfig.header(name, value)` apply to these
+requests too, and a header changed later is used from the next request.
 
 The context is not sent: the server serves the features with their strategies, and each context evaluates them
 itself, as with a client evaluated key. With `forFeaturesUrl(url, true)` the context is sent as query parameters and
@@ -1265,6 +1275,9 @@ FeatureRepository repo = new ClientFeatureRepository(myExecutorService);
 
 fhConfig.setRepository(repo);
 ----
+
+`fhConfig.close()` closes the repository the config created, along with its threads and any stores, listeners and
+interceptors registered with it. A repository you supply is yours, and others may be using it, so close it yourself.
 
 == Working with the repository
 

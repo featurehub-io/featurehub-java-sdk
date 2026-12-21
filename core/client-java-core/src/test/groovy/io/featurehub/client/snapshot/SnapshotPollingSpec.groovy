@@ -18,7 +18,7 @@ class SnapshotPollingSpec extends Specification {
   }
 
   SnapshotPolling polling(boolean sendContext = true, String url = 'https://my.app/api/features?app=web', Map headers = [:]) {
-    new SnapshotPolling(repo, url, sendContext, headers, Duration.ofSeconds(30))
+    new SnapshotPolling(repo, url, sendContext, { headers }, Duration.ofSeconds(30))
   }
 
   def "the url: its own parameters, then the context's, a list repeated, a context name replacing the url's"() {
@@ -57,6 +57,17 @@ class SnapshotPollingSpec extends Specification {
       1 * repo.updateFeatures({ it*.key == ['ling'] }, 'featurehub-edge')
       p.request().headers['If-None-Match'] == '"e1"'
       p.request().headers['X-Gateway'] == 'orm'
+  }
+
+  def "headers are read for each request, so a renewed token is sent"() {
+    given:
+      def headers = [Authorization: 'fiona']
+      def p = polling(true, 'https://my.app/features', headers)
+      p.request()
+    when:
+      headers.Authorization = 'chago'
+    then:
+      p.request().headers['Authorization'] == 'chago'
   }
 
   def "without an ETag header, the snapshot's sha in quotes is the ETag"() {

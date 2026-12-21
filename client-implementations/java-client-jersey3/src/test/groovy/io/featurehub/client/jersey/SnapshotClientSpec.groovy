@@ -55,4 +55,21 @@ class SnapshotClientSpec extends Specification {
       1 * repo.notify(SSEResultState.FAILURE, _)
       c.stopped
   }
+
+  def "FEATUREHUB_POLLING_REQ_TIMEOUT limits a request to your own server too"() {
+    given: "a server that accepts connections and never answers"
+      io.featurehub.client.FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_POLLING_REQ_TIMEOUT' ? '300ms' : null })
+      def silent = new ServerSocket(0)
+      def c = new SnapshotClient(repo, EdgeFeatureHubConfig.forFeaturesUrl("http://localhost:${silent.localPort}/features"))
+    when:
+      def poll = java.util.concurrent.CompletableFuture.supplyAsync { c.poll().get() }
+      poll.get(5, java.util.concurrent.TimeUnit.SECONDS)
+    then:
+      noExceptionThrown()
+      !c.stopped
+    cleanup:
+      io.featurehub.client.FeatureHubEnvironment.setSource(null)
+      silent?.close()
+      c?.close()
+  }
 }

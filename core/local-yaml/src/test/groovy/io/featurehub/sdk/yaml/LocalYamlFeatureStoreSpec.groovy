@@ -211,4 +211,20 @@ class LocalYamlFeatureStoreSpec extends YamlSpecBase {
     then:
       1 * repo.updateFeatures({ List<FeatureState> fs -> fs[0].type == FeatureValueType.JSON && fs[0].value == null }, 'local-yaml-store')
   }
+
+  def "a JSON feature keeps its empty and null values"() {
+    given:
+      def f = yamlWith('empties.yaml', 'flagValues:\n  ling-orm: {shop: "", tags: [], menu: {}, chago: ~, name: tofu, "omu&co": [1, "", ~]}\n')
+      def config = new io.featurehub.client.EdgeFeatureHubConfig()
+      new LocalYamlFeatureStore(config, f.absolutePath)
+      def interceptor = new LocalYamlValueInterceptor(config, f.absolutePath)
+      def expected = '{"shop":"","tags":[],"menu":{},"chago":null,"name":"tofu","omu&co":[1,"",null]}'
+    expect:
+      io.featurehub.client.utils.Conversion.toTypedValue(FeatureValueType.JSON,
+        [shop: '', tags: []], 'ling-orm', config.internalRepository) == '{"shop":"","tags":[]}'
+      config.repository.feature('ling-orm').rawJson == expected
+    cleanup:
+      interceptor?.close()
+      config?.close()
+  }
 }

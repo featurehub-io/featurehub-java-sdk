@@ -35,6 +35,7 @@ class ServerEvalContextSpec extends Specification {
         return CompletableFuture.completedFuture(scc)
       }
       3 * repo.execute { Runnable cmd -> cmd.run() }
+      _ * repo.getExecutor() >> null
       0 * _
   }
 }

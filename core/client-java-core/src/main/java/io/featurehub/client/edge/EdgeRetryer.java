@@ -66,14 +66,13 @@ public class EdgeRetryer implements EdgeRetryService {
    */
   @Nullable private final Double backoffGrowth;
   /**
-   * backoffMultiplier - this is how much to multiply the backoff - the backoff is a random value between 0 and 1, which is multiplied by this
-   * value.
+   * A random amount between one and two times this many milliseconds is added to each wait.
    */
   private final int backoffMultiplier;
   private final int maximumBackoffTimeMs;
-  // this will change over the lifetime of reconnect attempts, internal use only. Reset on connection threads and grown
-  // on our own thread, so volatile.
-  private volatile int currentBackoffMultiplier;
+  // how many times the first wait the next one is: 1 until a failure. Reset on connection threads and grown on our own
+  // thread, so volatile.
+  private volatile double backoffScale = 1;
   /**
    * if the connectionk attempt to connect fails, how long do we wait before attempting to reconnect
    */
@@ -134,7 +133,6 @@ public class EdgeRetryer implements EdgeRetryService {
     this.backoffMultiplier = backoffMultiplier;
     this.maximumBackoffTimeMs = maximumBackoffTimeMs;
 
-    currentBackoffMultiplier = backoffMultiplier;
     this.connectionFailureBackoffTimeMs = initialRetryDelayMs;
 
     executorService = makeExecutorService();
@@ -149,7 +147,7 @@ public class EdgeRetryer implements EdgeRetryService {
     log.trace("[featurehub-sdk] retryer triggered {}", state);
     if (!notFoundState && !stopped && !executorService.isShutdown()) {
       if (state == EdgeConnectionState.SUCCESS) {
-        currentBackoffMultiplier = backoffMultiplier;
+        backoffScale = 1;
       } else if (state == EdgeConnectionState.API_KEY_NOT_FOUND) {
         log.warn("[featurehub-sdk] terminal failure attempting to connect to Edge, API KEY does not exist.");
         notFoundState = true;
@@ -342,7 +340,7 @@ public class EdgeRetryer implements EdgeRetryService {
 
   @Override
   public int getCurrentBackoffMultiplier() {
-    return currentBackoffMultiplier;
+    return (int) Math.min(Integer.MAX_VALUE, backoffMultiplier * backoffScale);
   }
 
   @Override
@@ -366,13 +364,17 @@ public class EdgeRetryer implements EdgeRetryService {
   // holds the thread for a specific period of time and then returns
   // while setting the next backoff incase we come back
   protected void backoff(int baseTime, boolean adjustBackoff) {
-    if (!pause(calculateBackoff(baseTime, currentBackoffMultiplier))) {
+    // base * growth^(failures - 1), capped (featurehub-protocol.yaml streaming.connection_errors.backoff)
+    final int wait = (int) Math.min(maximumBackoffTimeMs, baseTime * backoffScale);
+
+    if (!pause(calculateBackoff(wait, backoffMultiplier))) {
       // the reconnect was cancelled, it never happened so it mustn't make later backoffs any longer
       return;
     }
 
     if (adjustBackoff) {
-      currentBackoffMultiplier = newBackoff(currentBackoffMultiplier);
+      // it only has to reach the maximum, so don't let it grow for ever
+      backoffScale = Math.min(Integer.MAX_VALUE, backoffScale * nextGrowth());
     }
   }
 
@@ -389,6 +391,14 @@ public class EdgeRetryer implements EdgeRetryService {
     }
   }
 
+  private double nextGrowth() {
+    return backoffGrowth == null ? 1 + Math.random() : backoffGrowth;
+  }
+
+  /**
+   * @param baseTime - how long to wait
+   * @param backoff - a random amount between one and two times this is added, so clients don't all reconnect at once
+   */
   public long calculateBackoff(int baseTime, int backoff) {
     final long randomBackoff = baseTime + (long) ((1 + Math.random()) * backoff);
 
@@ -401,8 +411,12 @@ public class EdgeRetryer implements EdgeRetryService {
     return finalBackoff;
   }
 
+  /**
+   * @deprecated the whole wait grows with each consecutive failure now, so this is not used
+   */
+  @Deprecated
   public int newBackoff(int currentBackoff) {
-    int backoff = (int) ((backoffGrowth == null ? 1 + Math.random() : backoffGrowth) * currentBackoff);
+    int backoff = (int) (nextGrowth() * currentBackoff);
 
     if (backoff < 2) {
       backoff = 3;

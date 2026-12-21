@@ -53,6 +53,11 @@ public class ServerEvalFeatureContext extends BaseClientContext {
 
     xHeader = newHeader;
 
+    // the config has closed: there is nothing to wait for, nor a thread to wait on
+    if (repository.getExecutor() != null && repository.getExecutor().isShutdown()) {
+      return CompletableFuture.completedFuture(this);
+    }
+
     CompletableFuture<ClientContext> future = new CompletableFuture<>();
 
     repository.execute(() -> {

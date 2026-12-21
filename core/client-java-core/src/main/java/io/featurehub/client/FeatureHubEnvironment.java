@@ -141,6 +141,15 @@ public final class FeatureHubEnvironment {
   }
 
   /**
+   * How long one polling request may take, in milliseconds (0 is no limit): FEATUREHUB_POLLING_REQ_TIMEOUT, or the
+   * default if it is not set or can't be read.
+   */
+  public static int pollingRequestTimeoutMs(@NotNull Duration defaultTimeout) {
+    final Duration timeout = durationOrWarn(POLLING_REQ_TIMEOUT);
+    return (int) Math.min(Integer.MAX_VALUE, (timeout == null ? defaultTimeout : timeout).toMillis());
+  }
+
+  /**
    * FEATUREHUB_SSE_BACKOFF_MULTIPLIER: a number (not a duration), at least 1. Logged and ignored otherwise.
    */
   public static @Nullable Double backoffMultiplier() {

@@ -2,6 +2,7 @@ package io.featurehub.client.jersey;
 
 import io.featurehub.client.EdgeService;
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.Readiness;
 import io.featurehub.client.edge.EdgePolling;
@@ -14,6 +15,7 @@ import org.glassfish.jersey.message.GZipEncoder;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
@@ -24,7 +26,7 @@ import java.util.concurrent.Future;
  * is decided by {@link SnapshotPolling}; this makes the requests.
  */
 public class SnapshotClient implements EdgeService {
-  /** How long connecting, and reading, may take. */
+  /** How long connecting, and reading, may take unless FEATUREHUB_POLLING_REQ_TIMEOUT says otherwise. */
   public static final int DEFAULT_TIMEOUT_MS = 30_000;
 
   @NotNull private final InternalFeatureRepository repository;
@@ -41,14 +43,20 @@ public class SnapshotClient implements EdgeService {
                         @Nullable FeatureService client) {
     this.repository = repository != null ? repository : Objects.requireNonNull(config.getInternalRepository());
     this.config = config;
-    this.client = client != null ? client : new FeatureServiceImpl(ClientBuilder.newBuilder()
-      .property(ClientProperties.CONNECT_TIMEOUT, DEFAULT_TIMEOUT_MS)
-      .property(ClientProperties.READ_TIMEOUT, DEFAULT_TIMEOUT_MS)
-      .register(new EncodingFeature(GZipEncoder.class, DeflateEncoder.class))
-      .build());
+    this.client = client != null ? client : makeClient();
     this.polling = new SnapshotPolling(this.repository,
       Objects.requireNonNull(config.getFeaturesUrl(), "the config has no features URL"),
-      config.isServerEvaluation(), config.getExtraHeaders(), EdgePolling.configuredInterval(config, 0));
+      config.isServerEvaluation(), config::getExtraHeaders, EdgePolling.configuredInterval(config, 0));
+  }
+
+  private static FeatureService makeClient() {
+    final int timeout = FeatureHubEnvironment.pollingRequestTimeoutMs(Duration.ofMillis(DEFAULT_TIMEOUT_MS));
+
+    return new FeatureServiceImpl(ClientBuilder.newBuilder()
+      .property(ClientProperties.CONNECT_TIMEOUT, timeout)
+      .property(ClientProperties.READ_TIMEOUT, timeout)
+      .register(new EncodingFeature(GZipEncoder.class, DeflateEncoder.class))
+      .build());
   }
 
   @Override

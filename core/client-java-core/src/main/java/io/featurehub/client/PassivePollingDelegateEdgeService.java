@@ -30,6 +30,15 @@ public class PassivePollingDelegateEdgeService extends BasePollingDelegateEdgeSe
     super.postPollActivity();
   }
 
+  /**
+   * With no features yet, none can be evaluated, which is what makes a passive client poll, so building a context has
+   * to. As for any other poll, not until the interval is up.
+   */
+  @Override
+  protected Future<Readiness> retry() {
+    return poll();
+  }
+
   @Override
   public Future<Readiness> poll() {
     final Long last = whenLastPolled;

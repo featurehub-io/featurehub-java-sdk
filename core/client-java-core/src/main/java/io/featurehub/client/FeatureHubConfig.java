@@ -188,18 +188,20 @@ public interface FeatureHubConfig {
   default boolean isReady() { return getReadiness() == Readiness.Ready; }
 
   /**
-   * Blocks until the repository reaches the Ready state or the timeout elapses.
+   * Blocks until the features have arrived, the connection has failed without any, or the timeout elapses. Features
+   * whose connection has since stopped for good (Stale) count as arrived.
    * Calls poll() on the edge service to trigger an initial data fetch, then
    * rechecks readiness every 200 ms.
    *
    * @param timeout maximum time to wait
    * @param unit    time unit for the timeout
-   * @return true if ready within the timeout, false if the timeout elapsed or the thread was interrupted
+   * @return true if the features arrived within the timeout, false if it elapsed, the connection failed or the thread
+   * was interrupted
    */
   boolean waitForReady(long timeout, TimeUnit unit);
 
   /**
-   * Blocks for at most 10 seconds until the repository reaches the Ready state.
+   * As {@link #waitForReady(long, TimeUnit)}, for at most 10 seconds.
    * Returns false if the thread is interrupted.
    */
   default boolean waitForReady() { return waitForReady(10, TimeUnit.SECONDS); }

@@ -3,6 +3,7 @@ package io.featurehub.client;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * This class is ONLY used when we are doing client side evaluation. So the edge service stays the same.
@@ -17,14 +18,19 @@ class ClientEvalFeatureContext extends BaseClientContext {
   // this doesn't matter for client eval
   @Override
   public Future<ClientContext> build() {
-    return CompletableFuture.supplyAsync(() -> {
-      try {
-        edgeService.contextChange(null, "0").get();
-      } catch (InterruptedException|ExecutionException ignored) {
-      }
+    try {
+      return CompletableFuture.supplyAsync(() -> {
+        try {
+          edgeService.contextChange(null, "0").get();
+        } catch (InterruptedException|ExecutionException ignored) {
+        }
 
-      return this;
-    }, repository.getExecutor());
+        return this;
+      }, repository.getExecutor());
+    } catch (RejectedExecutionException e) {
+      // the config has closed: there is no connection to start, nor a thread to start it on
+      return CompletableFuture.completedFuture(this);
+    }
   }
 
   /**

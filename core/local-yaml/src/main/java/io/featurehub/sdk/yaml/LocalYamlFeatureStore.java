@@ -2,6 +2,7 @@ package io.featurehub.sdk.yaml;
 
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
+import io.featurehub.client.utils.JsonText;
 import io.featurehub.sse.model.FeatureState;
 import io.featurehub.sse.model.FeatureValueType;
 import java.math.BigDecimal;
@@ -108,7 +109,7 @@ public class LocalYamlFeatureStore {
         return value == null ? null : value.toString();
       case JSON:
         try {
-          return repository.getJsonObjectMapper().writeValueAsString(value);
+          return JsonText.write(repository.getJsonObjectMapper(), value);
         } catch (Exception e) {
           log.warn("Unable to turn the value of '{}' into JSON", key, e);
           return null;

@@ -41,7 +41,27 @@ class FeaturesUrlConfigSpec extends Specification {
       config(true).serverEvaluation
   }
 
-  def "with nothing chosen it polls actively, every 180 seconds, with the factory's snapshot client"() {
+  def "with no interval, in code or in the environment, it is a validation error"() {
+    given:
+      if (type) vars['FEATUREHUB_CONNECT_TYPE'] = type
+      def c = config()
+      if (inCode) c.restActive()
+    when:
+      c.newContext()
+    then:
+      thrown(FeatureHubValidationException)
+      0 * factory._
+    where:
+      type      | inCode
+      null      | false
+      null      | true
+      'active'  | false
+      'passive' | false
+  }
+
+  def "with no mode chosen it polls actively, with the factory's snapshot client"() {
+    given:
+      vars['FEATUREHUB_CONNECT_INTERVAL'] = '45s'
     when:
       def edge = config().getEdgeService().get()
     then:
@@ -49,7 +69,7 @@ class FeaturesUrlConfigSpec extends Specification {
       0 * factory.createSSEEdge(*_)
       0 * factory.createRestEdge(*_)
       edge instanceof ActivePollingDelegateEdgeService
-      config.pollInterval == EdgeFeatureHubConfig.DEFAULT_POLL_INTERVAL
+      config.pollInterval == Duration.ofSeconds(45)
   }
 
   def "passive polling may be chosen in code or with FEATUREHUB_CONNECT_TYPE"() {

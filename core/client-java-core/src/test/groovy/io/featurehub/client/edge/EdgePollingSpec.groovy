@@ -259,22 +259,25 @@ class EdgePollingSpec extends Specification {
       p.currentIntervalMs() == 1_000
   }
 
-  def "needsContextChange: always until there is an ETag and the repository is Ready"() {
+  def "needsContextChange: only until the context has been asked for, even if that failed or gave no ETag"() {
     given:
       def p = polling()
+      repo.getReadiness() >> Readiness.NotReady
     expect:
       p.needsContextChange(null, '0')
     when:
-      p.setEtag('"etag"')
+      p.response(p.request(), status, null, '[]')
     then:
-      p.needsContextChange(null, '0') // the repository is not Ready
+      !p.needsContextChange(null, '0')
+    where:
+      status << [200, 500]
   }
 
   def "needsContextChange: a server evaluated key needs one when the context differs"() {
     given:
       def p = polling()
       p.contextChange('userkey=ling', 'sha-ling')
-      p.setEtag('"etag"')
+      p.request()
       repo.getReadiness() >> Readiness.Ready
     expect:
       !p.needsContextChange('userkey=ling', 'sha-ling')
@@ -285,7 +288,7 @@ class EdgePollingSpec extends Specification {
     given:
       serverEvaluation = false
       def p = polling()
-      p.setEtag('"etag"')
+      p.request()
       repo.getReadiness() >> Readiness.Ready
     expect:
       !p.needsContextChange('userkey=orm', 'sha-orm')

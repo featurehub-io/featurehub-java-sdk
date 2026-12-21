@@ -33,12 +33,16 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   private final List<String> apiKeys;
   private final UUID environmentId;
   private final boolean noopMode;
+  // the repository made here, which close() closes. One given to setRepository belongs to whoever made it.
+  private final ClientFeatureRepository ownRepository = new ClientFeatureRepository();
   @Nullable
-  private InternalFeatureRepository repository = new ClientFeatureRepository();
+  private InternalFeatureRepository repository = ownRepository;
   @Nullable
   private EdgeService edgeService;
   @Nullable
   private Supplier<EdgeService> edgeServiceSupplier;
+  // given to setEdgeService, so choosing a mode doesn't replace it
+  private boolean customEdgeService;
 
   @Nullable private ServerEvalFeatureContext serverEvalFeatureContext;
 
@@ -426,12 +430,20 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
       throw new FeatureHubValidationException("a features URL can only be polled, it can't be streamed");
     }
 
-    if (edgeType == null) {
-      edgeType = type == FeatureHubEnvironment.ConnectType.PASSIVE ? EdgeType.REST_PASSIVE : EdgeType.REST_ACTIVE;
+    if (interval == null) {
+      final Duration chosen = codeInterval != null ? codeInterval : FeatureHubEnvironment.connectInterval();
+
+      // no default here, unlike polling FeatureHub: it is your server, so how often to ask it is yours to say
+      if (chosen == null) {
+        throw new FeatureHubValidationException(String.format("a features URL needs a poll interval: set %s or give " +
+          "one in code, e.g. restActive(Duration.ofSeconds(30))", FeatureHubEnvironment.CONNECT_INTERVAL));
+      }
+
+      interval = chosen;
     }
 
-    if (interval == null) {
-      interval = codeInterval != null ? codeInterval : orDefault(FeatureHubEnvironment.connectInterval());
+    if (edgeType == null) {
+      edgeType = type == FeatureHubEnvironment.ConnectType.PASSIVE ? EdgeType.REST_PASSIVE : EdgeType.REST_ACTIVE;
     }
   }
 
@@ -484,6 +496,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   public FeatureHubConfig setEdgeService(@NotNull Supplier<EdgeService> edgeService) {
     if (closed) return this;
     this.edgeServiceSupplier = edgeService;
+    this.customEdgeService = true;
     return this;
   }
 
@@ -570,8 +583,9 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
 
     long deadlineMs = System.currentTimeMillis() + unit.toMillis(timeout);
 
-    while (getReadiness() != Readiness.Ready) {
-      if (System.currentTimeMillis() >= deadlineMs) {
+    while (!hasFeatures()) {
+      // Failed is final
+      if (getReadiness() == Readiness.Failed || System.currentTimeMillis() >= deadlineMs) {
         return false;
       }
       try {
@@ -583,6 +597,16 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     }
 
     return true;
+  }
+
+  /**
+   * Ready, or stopped for good having received features (featurehub-protocol.yaml providers.initialisation). Stale on
+   * its own is a context change, whose features are still to come.
+   */
+  private boolean hasFeatures() {
+    final Readiness readiness = getReadiness();
+    return readiness == Readiness.Ready ||
+      (readiness == Readiness.Stale && (isConnectionFailed() || isEnvironmentStale()));
   }
 
   @Override
@@ -605,6 +629,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     edgeServiceSupplier = null;
     serverEvalFeatureContext = null;
     repository = null;
+    ownRepository.configClosed();
   }
 
   @Override
@@ -622,6 +647,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     edgeType = EdgeType.STREAMING;
     codeInterval = null;
     interval = null;
+    modeChanged();
     return this;
   }
 
@@ -639,7 +665,15 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     edgeType = type;
     codeInterval = pollInterval;
     interval = null; // chosen as we connect, FEATUREHUB_CONNECT_INTERVAL may supply it
+    modeChanged();
     return this;
+  }
+
+  // a mode chosen after connecting is used by the next connection (after closeEdge)
+  private void modeChanged() {
+    if (!customEdgeService) {
+      edgeServiceSupplier = null;
+    }
   }
 
   @Override

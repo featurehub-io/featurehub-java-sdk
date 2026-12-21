@@ -3,6 +3,7 @@ package io.featurehub.okhttp;
 import io.featurehub.client.EdgeFeatureHubConfig;
 import io.featurehub.client.EdgeService;
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.Readiness;
 import io.featurehub.client.edge.EdgePolling;
@@ -31,27 +32,36 @@ import java.util.concurrent.Future;
  */
 public class SnapshotClient implements EdgeService {
   private static final Logger log = LoggerFactory.getLogger(SnapshotClient.class);
-  /** How long a whole request may take when the config says nothing else. */
+  /** How long a whole request may take unless FEATUREHUB_POLLING_REQ_TIMEOUT says otherwise. */
   public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
 
   @NotNull private final InternalFeatureRepository repository;
   @NotNull private final FeatureHubConfig config;
   @NotNull private final OkHttpClient client;
+  // made here, so ours to shut down
+  private final boolean ownClient;
   @NotNull private final SnapshotPolling polling;
 
   public SnapshotClient(@Nullable InternalFeatureRepository repository, @NotNull FeatureHubConfig config) {
-    this(repository, config, new OkHttpClient.Builder().callTimeout(DEFAULT_TIMEOUT).build());
+    this(repository, config, new OkHttpClient.Builder()
+      .callTimeout(Duration.ofMillis(FeatureHubEnvironment.pollingRequestTimeoutMs(DEFAULT_TIMEOUT))).build(), true);
   }
 
-  /** With your own OKHttp client: one configured with a proxy, say. */
+  /** With your own OKHttp client: one configured with a proxy, say. It is yours to shut down. */
   public SnapshotClient(@Nullable InternalFeatureRepository repository, @NotNull FeatureHubConfig config,
                         @NotNull OkHttpClient client) {
+    this(repository, config, client, false);
+  }
+
+  private SnapshotClient(@Nullable InternalFeatureRepository repository, @NotNull FeatureHubConfig config,
+                         @NotNull OkHttpClient client, boolean ownClient) {
+    this.ownClient = ownClient;
     this.repository = repository != null ? repository : Objects.requireNonNull(config.getInternalRepository());
     this.config = config;
     this.client = client;
     this.polling = new SnapshotPolling(this.repository,
       Objects.requireNonNull(config.getFeaturesUrl(), "the config has no features URL"),
-      config.isServerEvaluation(), config.getExtraHeaders(), EdgePolling.configuredInterval(config, 0));
+      config.isServerEvaluation(), config::getExtraHeaders, EdgePolling.configuredInterval(config, 0));
   }
 
   @Override
@@ -123,7 +133,10 @@ public class SnapshotClient implements EdgeService {
   @Override
   public void close() {
     polling.close();
-    client.dispatcher().executorService().shutdownNow();
+
+    if (ownClient) {
+      client.dispatcher().executorService().shutdownNow();
+    }
   }
 
   @Override

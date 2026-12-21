@@ -36,8 +36,8 @@ import java.util.function.Function;
  * every other source and writes them back, and every {@code refreshTimeoutSeconds} checks for features other
  * processes have written.
  *
- * <p>It refuses to attach (logs an error and does nothing) for a server-evaluated key: those features were evaluated
- * for one context and must not be shared.
+ * <p>It refuses to attach (logs an error and does nothing) for a server-evaluated key, whose features were evaluated
+ * for one context and must not be shared, and without an API key, as the Redis keys are named by its environment.
  *
  * <h2>Redis key layout</h2>
  * <pre>
@@ -121,6 +121,14 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
       return;
     }
 
+    if (config.apiKeys().isEmpty()) {
+      log.error("[featurehub-sdk] the Redis store can't be used without an API key: its Redis keys are named by the "
+        + "environment, so features from different places would be mixed up. It will not be used.");
+      this.connected = false;
+      this.scheduler = null;
+      return;
+    }
+
     loadFromRedis(repo);
 
     repo.registerRawUpdateFeatureListener(this);
@@ -134,7 +142,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
       TimeUnit.SECONDS);
   }
 
-  /** Whether the store attached: it does not for a server-evaluated key. */
+  /** Whether the store attached: it does not for a server-evaluated key, or without an API key. */
   public boolean isConnected() {
     return connected;
   }

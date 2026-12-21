@@ -11,8 +11,8 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.core.Response;
 
 /**
- * This follows our Java recommendation patterns to return a 503 until you have a connected repository. If the
- * connection to the feature server permanently goes down, this would stop routing traffic to this server.
+ * This follows our Java recommendation patterns to return a 503 until you have features. If the connection to the
+ * feature server permanently goes down after that, the last features keep being used, so this keeps serving.
  */
 @Path("/health")
 public class HealthResource {
@@ -26,7 +26,7 @@ public class HealthResource {
   @GET
   @Path("/liveness")
   public Response liveness() {
-    if (config.getReadiness() == Readiness.Ready) {
+    if (hasFeatures()) {
       return Response.ok().build();
     }
 
@@ -36,10 +36,16 @@ public class HealthResource {
   @GET
   @Path("/readiness")
   public Response readiness() {
-    if (config.getReadiness() == Readiness.Ready) {
+    if (hasFeatures()) {
       return Response.ok().build();
     }
 
     return Response.status(503).build();
+  }
+
+  // Stale still has its features (the connection may have stopped for good), so restarting would only lose them
+  private boolean hasFeatures() {
+    final Readiness readiness = config.getReadiness();
+    return readiness == Readiness.Ready || readiness == Readiness.Stale;
   }
 }

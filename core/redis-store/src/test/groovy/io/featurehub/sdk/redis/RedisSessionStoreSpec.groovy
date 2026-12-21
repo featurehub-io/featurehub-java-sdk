@@ -42,6 +42,7 @@ class RedisSessionStoreSpec extends Specification {
   InternalFeatureRepository repo = Mock()
   def mapper = new Jackson2ObjectMapper()
   ScheduledExecutorService scheduler = Mock()
+  List<String> apiKeys = ['ling*orm']
   UUID envId = UUID.fromString("a1b2c3d4-0000-4000-8000-000000000001")
   String dataKey = "featurehub_${envId}"
   String shaKey = "featurehub_${envId}_sha"
@@ -53,6 +54,7 @@ class RedisSessionStoreSpec extends Specification {
   def setup() {
     config.getEnvironmentId() >> envId
     config.getInternalRepository() >> repo
+    config.apiKeys() >> { apiKeys }
     repo.getJsonObjectMapper() >> mapper
   }
 
@@ -123,6 +125,19 @@ class RedisSessionStoreSpec extends Specification {
       s.close()
     then:
       noExceptionThrown()
+  }
+
+  def "redis-refuses: without an API key it is never attached, as nothing names whose features they are"() {
+    given:
+      apiKeys = []
+      inRedis([feature(lingId, "ling", 2)])
+    when:
+      def s = store()
+    then:
+      !s.connected
+      0 * repo.updateFeatures(*_)
+      0 * repo.registerRawUpdateFeatureListener(_)
+      0 * scheduler._
   }
 
   def "own-source-ignored: updates from the store's own source are not written back"() {

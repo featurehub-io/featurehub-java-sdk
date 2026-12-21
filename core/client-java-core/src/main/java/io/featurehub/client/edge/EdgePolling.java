@@ -3,7 +3,6 @@ package io.featurehub.client.edge;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.InternalFeatureRepository;
-import io.featurehub.client.Readiness;
 import io.featurehub.javascript.JavascriptObjectMapper;
 import io.featurehub.sse.model.FeatureEnvironmentCollection;
 import io.featurehub.sse.model.FeatureState;
@@ -42,6 +41,8 @@ public class EdgePolling {
   // which context the ETag and any request in flight belong to: a context change moves it on
   private long contextGeneration = 0;
   @Nullable private String etag;
+  // the current context has been asked for, whether or not it was answered
+  private boolean requested;
   // the interval in use: FeatureHub's pollInterval if it gave one, otherwise the configured interval
   private volatile long intervalMs;
   // once stopped (a 4xx, a 236, or closed) no more requests are made
@@ -108,6 +109,7 @@ public class EdgePolling {
       }
 
       headers.put("X-SDK", sdkHeader);
+      requested = true;
 
       return new Request(EdgeRequest.pollingUrl(config, contextSha), Collections.unmodifiableMap(headers),
         contextGeneration);
@@ -130,6 +132,7 @@ public class EdgePolling {
       if (changed) {
         contextGeneration++;
         etag = null;
+        requested = false;
       }
 
       return changed;
@@ -137,13 +140,15 @@ public class EdgePolling {
   }
 
   /**
-   * @return true if the context has not been fetched yet, or has changed (server evaluated keys)
+   * Asked for once: if that failed, or was answered without an ETag, the next poll asks again, not each new context
+   * (featurehub-protocol.yaml polling_transport.passive_polling.failure_backoff).
+   *
+   * @return true if the context has not been asked for yet, or has changed (server evaluated keys)
    */
   public boolean needsContextChange(@Nullable String header, @NotNull String sha) {
     synchronized (lock) {
       // a client evaluated key's context never goes to Edge, so only a server evaluated one can change what it holds
-      return etag == null || repository.getReadiness() != Readiness.Ready ||
-        (config.isServerEvaluation() && !sha.equals(contextSha));
+      return !requested || (config.isServerEvaluation() && !sha.equals(contextSha));
     }
   }
 

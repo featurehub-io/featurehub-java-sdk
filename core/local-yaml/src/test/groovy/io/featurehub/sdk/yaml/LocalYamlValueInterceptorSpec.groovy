@@ -83,7 +83,6 @@ class LocalYamlValueInterceptorSpec extends YamlSpecBase {
     when:
       def result = match(interceptor(testYaml()), 'myJson')
     then:
-      1 * jsonMapper.writeValueAsString({ it instanceof Map }) >> '{"colour":"red","count":"5"}'
       result.matched
       result.value instanceof String
       (result.value as String).contains('"colour"')
@@ -94,7 +93,6 @@ class LocalYamlValueInterceptorSpec extends YamlSpecBase {
     when:
       def result = match(interceptor(testYaml()), 'myJsonList')
     then:
-      1 * jsonMapper.writeValueAsString({ it instanceof List }) >> '["a","b"]'
       result.matched
       result.value instanceof String
       (result.value as String).contains('"a"')
@@ -190,9 +188,7 @@ class LocalYamlValueInterceptorSpec extends YamlSpecBase {
       def mapResult = matchTyped(i, 'obj', FeatureValueType.JSON)
       def listResult = matchTyped(i, 'arr', FeatureValueType.JSON)
     then:
-      1 * jsonMapper.writeValueAsString({ it instanceof Map }) >> '{"x":"1"}'
-      1 * jsonMapper.writeValueAsString({ it instanceof List }) >> '["p","q"]'
-      mapResult.value == '{"x":"1"}'
+      mapResult.value == '{"x":1}'
       listResult.value == '["p","q"]'
   }
 

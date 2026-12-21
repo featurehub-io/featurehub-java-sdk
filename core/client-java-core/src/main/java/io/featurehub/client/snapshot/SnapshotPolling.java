@@ -1,7 +1,6 @@
 package io.featurehub.client.snapshot;
 
 import io.featurehub.client.InternalFeatureRepository;
-import io.featurehub.client.Readiness;
 import io.featurehub.sse.model.SSEResultState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -20,6 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * The rules of the snapshot client (feature-snapshot-protocol.yaml client), which fetches features from your own
@@ -34,7 +34,7 @@ public class SnapshotPolling {
   private final InternalFeatureRepository repository;
   private final String baseUrl;
   private final boolean sendContext;
-  private final Map<String, String> customHeaders;
+  private final Supplier<Map<String, String>> customHeaders;
   private final long intervalMs;
   private final Object lock = new Object();
 
@@ -43,6 +43,8 @@ public class SnapshotPolling {
   @Nullable private String header;
   @Nullable private String etag;
   @Nullable private String etagUrl;
+  // the current context has been asked for, whether or not it was answered
+  private boolean requested;
   private boolean stopped;
 
   /** A request to make. */
@@ -61,16 +63,16 @@ public class SnapshotPolling {
   /**
    * @param url         your server's features URL, which may already have query parameters
    * @param sendContext send the context as query parameters (a server-evaluated style, single context client)
-   * @param headers     sent with every request (gateway keys, auth, tracing)
+   * @param headers     sent with every request (gateway keys, auth, tracing), read for each one so they can change
    * @param interval    the poll interval; 0 polls once
    */
   public SnapshotPolling(@NotNull InternalFeatureRepository repository, @NotNull String url, boolean sendContext,
-                         @NotNull Map<String, String> headers, @NotNull Duration interval) {
+                         @NotNull Supplier<Map<String, String>> headers, @NotNull Duration interval) {
     this.repository = repository;
     this.baseUrl = url;
     this.url = url;
     this.sendContext = sendContext;
-    this.customHeaders = new LinkedHashMap<>(headers);
+    this.customHeaders = headers;
     this.intervalMs = interval.toMillis();
   }
 
@@ -84,7 +86,7 @@ public class SnapshotPolling {
       final Map<String, String> headers = new LinkedHashMap<>();
       headers.put("Accept", "application/json");
 
-      customHeaders.forEach((name, value) -> {
+      customHeaders.get().forEach((name, value) -> {
         if (!(etag != null && name.equalsIgnoreCase("If-None-Match")) && !name.equalsIgnoreCase("Accept")) {
           headers.put(name, value);
         }
@@ -95,6 +97,7 @@ public class SnapshotPolling {
         headers.put("If-None-Match", etag);
       }
 
+      requested = true;
       return new Request(url, Collections.unmodifiableMap(headers), generation);
     }
   }
@@ -116,14 +119,15 @@ public class SnapshotPolling {
 
       url = next;
       generation++;
+      requested = false;
       return true;
     }
   }
 
+  /** Asked for once: if that failed, or was answered without an ETag, the next poll asks again. */
   public boolean needsContextChange(@Nullable String header) {
     synchronized (lock) {
-      return etag == null || repository.getReadiness() != Readiness.Ready
-        || (sendContext && !(header == null ? this.header == null : header.equals(this.header)));
+      return !requested || (sendContext && !(header == null ? this.header == null : header.equals(this.header)));
     }
   }
 

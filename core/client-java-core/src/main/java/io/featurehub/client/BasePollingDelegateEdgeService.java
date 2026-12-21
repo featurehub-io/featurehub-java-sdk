@@ -12,7 +12,10 @@ import java.util.concurrent.Future;
 
 abstract public class BasePollingDelegateEdgeService implements EdgeService {
   private static final Logger log = LoggerFactory.getLogger(BasePollingDelegateEdgeService.class);
-  private boolean busy = false;
+  // how many requests have been asked for and not finished, and the context being fetched, if one is. Guarded by
+  // edgeService, as is waitingClients.
+  private int inFlight = 0;
+  @Nullable private String fetchingContext;
   protected List<CompletableFuture<Readiness>> waitingClients = new ArrayList<>();
   @NotNull
   protected final EdgeService edgeService;
@@ -25,8 +28,28 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
 
   @Override
   public @NotNull Future<Readiness> contextChange(@Nullable String newHeader, String contextSha) {
-    if (edgeService.isStopped() || !edgeService.needsContextChange(newHeader, contextSha)) {
+    if (edgeService.isStopped()) {
       return CompletableFuture.completedFuture(repo.getReadiness());
+    }
+
+    final boolean needed;
+
+    synchronized (edgeService) {
+      needed = edgeService.needsContextChange(newHeader, contextSha);
+
+      // it is already being fetched, or its features haven't arrived but a request is on its way: wait for that one
+      if (needed ? contextSha.equals(fetchingContext) : (inFlight > 0 && repo.getReadiness() != Readiness.Ready)) {
+        return waitForRequest();
+      }
+
+      if (needed) {
+        inFlight++;
+        fetchingContext = contextSha;
+      }
+    }
+
+    if (!needed) {
+      return repo.getReadiness() == Readiness.Ready ? CompletableFuture.completedFuture(Readiness.Ready) : retry();
     }
 
     // busyness does not matter here, we HAVE to poll with the next context change header
@@ -35,24 +58,40 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
     return repo.getExecutor()
       .submit(
         () -> {
-          synchronized (edgeService) {
-            busy = true;
+          try {
             // this replaces any poll that is scheduled, and schedules the next one when it finishes
             prePollActivity();
-          }
-          try {
             return edgeService.contextChange(newHeader, contextSha).get();
           } catch (Exception e) {
             log.error("failed to context change", e);
             return repo.getReadiness();
           } finally {
-            busy = false;
-
             log.trace("looping again cc");
+
+            synchronized (edgeService) {
+              if (contextSha.equals(fetchingContext)) {
+                fetchingContext = null;
+              }
+            }
 
             postPollActivity();
           }
         });
+  }
+
+  /**
+   * The context has been asked for but its features haven't arrived, and nothing is on its way. The next poll asks
+   * again.
+   */
+  protected Future<Readiness> retry() {
+    return CompletableFuture.completedFuture(repo.getReadiness());
+  }
+
+  // holding edgeService
+  private Future<Readiness> waitForRequest() {
+    final CompletableFuture<Readiness> change = new CompletableFuture<>();
+    waitingClients.add(change);
+    return change;
   }
 
   protected void prePollActivity() {
@@ -62,11 +101,14 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
   protected void postPollActivity() {
     List<CompletableFuture<Readiness>> clients = new ArrayList<>();
 
-    // unbusy ourselves and tell all the clients
-    synchronized (this) {
-      busy = false;
-      clients.addAll(waitingClients);
-      waitingClients.clear();
+    // once nothing is in flight, tell all the clients
+    synchronized (edgeService) {
+      inFlight--;
+
+      if (inFlight == 0) {
+        clients.addAll(waitingClients);
+        waitingClients.clear();
+      }
     }
 
     final Readiness readiness = repo.getReadiness();
@@ -80,14 +122,11 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
     }
 
     synchronized (edgeService) {
-      if (busy) {
-        // add them to the list
-        final CompletableFuture<Readiness> change = new CompletableFuture<>();
-        waitingClients.add(change);
-        return change;
+      if (inFlight > 0) {
+        return waitForRequest();
       }
 
-      busy = true;
+      inFlight++;
     }
 
     return repo.getExecutor()

@@ -37,8 +37,26 @@ Changed behaviour:
   Redis, and refuses server evaluated keys. Its SHA key is the same in every SDK. A string feature set to the empty
   string is now written to Redis as `""`; it was left out, so other instances read it as having no value.
 
+- An interval is required for a features URL (`forFeaturesUrl`); there is no 180 second default.
+- `RedisSessionStore` also refuses a config with no API key.
+- `fhConfig.close()` closes the stores, listeners and interceptors registered with the config, and stops its
+  repository's threads. A repository given to `setRepository` is left for you to close.
+- `waitForReady` returns true when the connection has stopped for good but the features arrived (`Stale`), and false at
+  once when it failed without any. Health checks should accept `Stale` as well as `Ready`.
+
 Also:
 
+- each failed reconnect waits longer than the last, up to the maximum. The waits barely grew.
+- building contexts no longer makes a request each time when Edge sent no ETag, the last poll failed or the interval
+  is 0.
+- stores, readiness listeners and connection event listeners are told of changes in the order they happened.
+- `FEATUREHUB_POLLING_REQ_TIMEOUT` applies to a features URL, and headers changed after connecting are sent to it.
+- empty strings, lists and objects are kept in JSON features read from YAML or set through the Test API.
+- a feature with no `environmentId`, which a features URL may serve, can be read. Reading it threw a
+  `NullPointerException`.
+- an invalid feature (no key, version or type) no longer stops snapshots being made.
+- a polling mode chosen again after `closeEdge()` is used. It polled once and stopped.
+- closing an OKHttp `SnapshotClient` no longer shuts down an `OkHttpClient` you gave it.
 - active polling polls once per interval. Once a context had been built it polled twice, for as long as it ran.
 - the Jersey 2 client's jar no longer contains its own, older copies of the feature models. Whichever jar came first on
   the classpath won, so an application could fail with a `NoSuchMethodError` on one machine and not on another.

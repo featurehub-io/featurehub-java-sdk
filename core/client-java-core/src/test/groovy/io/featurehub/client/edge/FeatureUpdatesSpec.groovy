@@ -89,4 +89,11 @@ class FeatureUpdatesSpec extends Specification {
       result.status == null
       !result.success
   }
+
+  def "a JSON value given as a map keeps its empty values"() {
+    expect:
+      FeatureUpdates.body(new io.featurehub.javascript.Jackson2ObjectMapper(),
+        new io.featurehub.sse.model.FeatureStateUpdate().value([shop: '', tags: []])) ==
+        '{"value":"{\\"shop\\":\\"\\",\\"tags\\":[]}"}'
+  }
 }

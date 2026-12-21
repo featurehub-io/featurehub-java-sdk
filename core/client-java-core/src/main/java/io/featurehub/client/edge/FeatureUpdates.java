@@ -1,6 +1,7 @@
 package io.featurehub.client.edge;
 
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.utils.JsonText;
 import io.featurehub.javascript.JavascriptObjectMapper;
 import io.featurehub.sse.model.FeatureStateUpdate;
 import java.io.IOException;
@@ -51,7 +52,7 @@ public final class FeatureUpdates {
     Object value = update.getValue();
 
     if (value instanceof Map || value instanceof Collection) {
-      value = mapper.writeValueAsString(value);
+      value = JsonText.write(mapper, value);
     }
 
     if (value != null) {
