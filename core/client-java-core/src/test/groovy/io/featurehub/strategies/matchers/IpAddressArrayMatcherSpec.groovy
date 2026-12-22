@@ -48,6 +48,18 @@ class IpAddressArrayMatcherSpec extends Specification {
       '192.168.86.72' | RolloutStrategyAttributeConditional.NOT_EQUALS | ['192.168.086.075']               || false
       '10.1.2.3'      | RolloutStrategyAttributeConditional.EQUALS     | ['172.16.0.0/255.240.0.0', '10.0.0.0/8'] || true
       '172.20.1.1'    | RolloutStrategyAttributeConditional.EQUALS     | ['172.16.0.0/255.240.0.0']        || true
+      // an IPv6 or invalid value among several is skipped for EQUALS and INCLUDES, wherever it is
+      '10.1.1.1'      | RolloutStrategyAttributeConditional.EQUALS     | ['2001:db8::/32', '10.0.0.0/8']   || true
+      '10.1.1.1'      | RolloutStrategyAttributeConditional.INCLUDES   | ['2001:db8::/32', '10.0.0.0/8']   || true
+      '10.1.1.1'      | RolloutStrategyAttributeConditional.EQUALS     | ['10.0.0.0/33', '10.0.0.0/8']     || true
+      '10.1.1.1'      | RolloutStrategyAttributeConditional.INCLUDES   | ['ling-orm', '10.1.1.1']          || true
+      '10.1.1.1'      | RolloutStrategyAttributeConditional.EQUALS     | ['10.0.0.0/8', '2001:db8::/32']   || true
+      '10.1.1.1'      | RolloutStrategyAttributeConditional.EQUALS     | ['2001:db8::/32', '10.0.0.0/33']  || false
+      '172.20.1.1'    | RolloutStrategyAttributeConditional.EQUALS     | ['2001:db8::/32', '10.0.0.0/8']   || false
+      'kwong pastry'  | RolloutStrategyAttributeConditional.EQUALS     | ['2001:db8::/32', '10.0.0.0/8']   || false
+      // not yet decided for NOT_EQUALS and EXCLUDES: an invalid value met first still makes them false
+      '8.8.8.8'       | RolloutStrategyAttributeConditional.EXCLUDES   | ['2001:db8::/32', '10.0.0.0/8']   || false
+      '8.8.8.8'       | RolloutStrategyAttributeConditional.NOT_EQUALS | ['10.0.0.0/33', '10.0.0.0/8']     || false
       '10.0.1.0/24'   | RolloutStrategyAttributeConditional.INCLUDES   | ['10.0.0.0/16']                   || true
       // IPv6 never matches, and a name is never looked up
       '::1'           | RolloutStrategyAttributeConditional.NOT_EQUALS | ['10.0.0.0/8']                    || false

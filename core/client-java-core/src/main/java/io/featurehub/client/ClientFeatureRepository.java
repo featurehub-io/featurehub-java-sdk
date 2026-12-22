@@ -545,8 +545,17 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       return;
     }
 
-    final FeatureStateBase<?> holder = readValue.getKey() == null ? featuresById.get(readValue.getId()) :
-      features.get(readValue.getKey());
+    // by id when the event has one, so a late delete of an old id leaves a feature made again with the same key;
+    // by key otherwise, or when the feature held under the key has no id to compare
+    FeatureStateBase<?> holder = readValue.getId() == null ? null : featuresById.get(readValue.getId());
+
+    if (holder == null && readValue.getKey() != null) {
+      final FeatureStateBase<?> byKey = features.get(readValue.getKey());
+
+      if (byKey != null && (readValue.getId() == null || byKey.feature.fs == null || byKey.feature.fs.getId() == null)) {
+        holder = byKey;
+      }
+    }
 
     if (holder != null) {
       removeFeature(holder, holder.feature.fs);

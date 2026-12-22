@@ -57,6 +57,10 @@ Changed behaviour:
   FeatureHub's next full set arrives; it was ignored until its version passed the old one's. A set holding a key twice
   (several API keys) takes the highest version. In read-only mode the store's set replaces what is held, whatever the
   versions.
+- A delete is matched by the feature's id when it has one, so a late delete of an old feature no longer removes one
+  made again with the same key.
+- An IP_ADDRESS strategy with EQUALS or INCLUDES skips an IPv6 or invalid value among its values, rather than not
+  matching at all.
 - After a streaming event whose features can't be read, no Last-Event-ID is sent until a full set arrives, so a
   reconnection gets every feature again.
 - Polling a server evaluated key: asking again for a context whose request failed makes a new request, also with an

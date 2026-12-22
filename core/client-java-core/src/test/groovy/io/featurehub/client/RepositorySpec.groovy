@@ -149,7 +149,7 @@ class RepositorySpec extends Specification {
     when: "i check the feature state"
       def f = repo.getFeat('banana').flag
     and: "i delete the feature"
-      def featureDel = fs().key('banana').version(2L).value(true).type(FeatureValueType.BOOLEAN)
+      def featureDel = fs().id(feature.id).key('banana').version(2L).value(true).type(FeatureValueType.BOOLEAN)
       repo.deleteFeature(featureDel)
     then:
       f

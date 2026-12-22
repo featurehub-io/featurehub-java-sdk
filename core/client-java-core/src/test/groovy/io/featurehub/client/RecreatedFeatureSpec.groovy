@@ -40,6 +40,35 @@ class RecreatedFeatureSpec extends Specification {
       held() == 'chago'
   }
 
+  def "a late delete of the old feature's id leaves a feature made again with the same key"() {
+    given:
+      repo.updateFeatures([ling(id2, 1, 'kwong pastry')], 'featurehub-edge')
+    when:
+      repo.deleteFeature(new FeatureState().id(id1).key('ling-orm').version(8), 'streaming')
+    then:
+      held() == 'kwong pastry'
+    when: "a delete with its own id removes it"
+      repo.deleteFeature(new FeatureState().id(id2).key('ling-orm').version(2), 'streaming')
+    then:
+      !repo.getFeat('ling-orm').exists()
+  }
+
+  def "a delete with an id still removes a feature held with no id, by key"() {
+    given:
+      repo.updateFeatures([new FeatureState().key('kornaphat').version(1).type(FeatureValueType.BOOLEAN).value(true).l(false)], 'local-yaml-store')
+    when:
+      repo.deleteFeature(new FeatureState().id(id2).key('kornaphat').version(2), 'streaming')
+    then:
+      !repo.getFeat('kornaphat').exists()
+  }
+
+  def "a delete with no id is matched by key"() {
+    when:
+      repo.deleteFeature(new FeatureState().key('ling-orm'), 'streaming')
+    then:
+      !repo.getFeat('ling-orm').exists()
+  }
+
   def "recreated-feature: a single update, or a full set from a store that only shares, follows the update rule"() {
     when:
       repo.updateFeature(ling(id2, 1, 'kwong pastry'), 'featurehub-edge')
