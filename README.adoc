@@ -1136,7 +1136,8 @@ fhConfig.init();
   keeps looking, and the config becomes ready once they are there. If Redis fails, or loses the features, the config
   keeps the features it has.
 * Create the store before the config starts (`init()`, `newContext()` or `waitForReady`): starting without one is a
-  `FeatureHubValidationException`, as is a server evaluated key or no key. Closing the config closes the store.
+  `FeatureHubValidationException`, as is a server evaluated key, a key with no environment id, or no key. Closing
+  the config closes the store.
 * A `LocalYamlFeatureStore` can be used as well, created before or after the Redis store: the Redis features win.
 
 The store uses `jedis 7.1.0` as its client dependency; include it in your project alongside

@@ -191,6 +191,49 @@ class StreamingConnectionTrackerSpec extends Specification {
       tracker.claim(true).lastEventId == "2"
   }
 
+  def "streaming-unreadable-event: after a #type event that can't be read no event id is kept, a later one's neither, until a full set"() {
+    given:
+      config.isServerEvaluation() >> true
+      retryer.fromValue("features") >> SSEResultState.FEATURES
+      retryer.fromValue("feature") >> SSEResultState.FEATURE
+      retryer.fromValue(type) >> SSEResultState.fromValue(type)
+      retryer.convertSSEState(_, '{"id": "ling', _, _) >> { throw new RuntimeException("JSON failed") }
+      def connection = tracker.claim(false)
+    when:
+      tracker.process(connection, reconnector, "features", "1", '[]')
+      tracker.process(connection, reconnector, type, "2", data)
+      tracker.process(connection, reconnector, "feature", "3", '{"id": "orm"}')
+      tracker.connectionLost(connection, 0, reconnector)
+      connection = tracker.claim(true)
+    then: "the reconnection gets every feature"
+      connection.lastEventId == null
+    when:
+      tracker.process(connection, reconnector, "features", "4", '[]')
+      tracker.connectionLost(connection, 0, reconnector)
+    then:
+      tracker.claim(true).lastEventId == "4"
+    where:
+      type             | data
+      "feature"        | '{"id": "ling'
+      "delete_feature" | '{"id": "ling'
+      "features"       | '{"id": "ling'
+      "feature"        | ''
+  }
+
+  def "an ack or bye whose data can't be read changes nothing"() {
+    given:
+      config.isServerEvaluation() >> true
+      retryer.fromValue("features") >> SSEResultState.FEATURES
+      retryer.fromValue("ack") >> SSEResultState.ACK
+      def connection = tracker.claim(false)
+    when:
+      tracker.process(connection, reconnector, "features", "1", '[]')
+      tracker.process(connection, reconnector, "ack", "2", '{"kwong')
+      tracker.connectionLost(connection, 0, reconnector)
+    then:
+      tracker.claim(true).lastEventId == "2"
+  }
+
   // a connection resumed from the features a previous connection sent, as an up to date client's is
   private StreamingConnectionTracker.Connection<String> resumedConnection() {
     retryer.fromValue("features") >> SSEResultState.FEATURES

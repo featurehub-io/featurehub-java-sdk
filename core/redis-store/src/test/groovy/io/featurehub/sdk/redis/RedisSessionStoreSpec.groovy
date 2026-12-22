@@ -641,7 +641,7 @@ class RedisSessionStoreSpec extends Specification {
     when:
       def s = readOnlyStore()
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L] }, true, "redis-store")
       1 * config.sharedStoreAttached(_)
       s.connected
   }
@@ -683,7 +683,7 @@ class RedisSessionStoreSpec extends Specification {
       inRedis([feature(lingId, "ling", 2), feature(ormId, "orm", 1), feature(pastryId, "kwong-pastry", 1, "mango")])
       s.refreshIfChanged()
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L, "kwong-pastry": 1L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L, "kwong-pastry": 1L] }, true, "redis-store")
     when: "unchanged"
       s.refreshIfChanged()
     then:
@@ -692,7 +692,7 @@ class RedisSessionStoreSpec extends Specification {
       inRedis([feature(lingId, "ling", 2)])
       s.refreshIfChanged()
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 2L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L] }, true, "redis-store")
   }
 
   def "read-only: the features and their sha are read together, so a write meanwhile is not read twice"() {
@@ -704,7 +704,7 @@ class RedisSessionStoreSpec extends Specification {
     when:
       s.refreshIfChanged()
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 3L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 3L] }, true, "redis-store")
     when:
       s.refreshIfChanged()
     then:
@@ -747,12 +747,12 @@ class RedisSessionStoreSpec extends Specification {
       inRedis([])
       s.refreshIfChanged()
     then: "a stored [] counts"
-      1 * repo.updateFeatures([], "redis-store")
+      1 * repo.updateFeatures([], true, "redis-store")
     when:
       inRedis([feature(lingId, "ling", 1)])
       s.refreshIfChanged()
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 1L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L] }, true, "redis-store")
     where:
       unreachable << [false, true]
   }
@@ -794,12 +794,12 @@ class RedisSessionStoreSpec extends Specification {
       redis.values[dataKey] = mapper.writeValueAsString([feature(lingId, "ling", 2)])
       s.refreshIfChanged()
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 2L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L] }, true, "redis-store")
     when: "a later change"
       inRedis([feature(lingId, "ling", 3)])
       s.refreshIfChanged()
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 3L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 3L] }, true, "redis-store")
   }
 
   def "read-only-last: another store's full set is followed by the features last read, again, from memory, even with Redis out of reach"() {
@@ -814,7 +814,7 @@ class RedisSessionStoreSpec extends Specification {
       down = unreachable
       registered.updateFeatures([feature(pastryId, "kwong-pastry", 0, "mango")], source)
     then:
-      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L] }, "redis-store")
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L] }, true, "redis-store")
       redis.commands.size() == commands
       redis.writes == 0
     where:
@@ -870,5 +870,66 @@ class RedisSessionStoreSpec extends Specification {
       attempts == 5
     cleanup:
       s?.close()
+  }
+
+  def "redis-refuses: several API keys are never attached, as one environment's key would be given several environments' features"() {
+    given:
+      apiKeys = ['default/a1b2c3d4-0000-4000-8000-000000000001/ling*orm', 'default/b1b2c3d4-0000-4000-8000-000000000002/orm*korn']
+      inRedis([feature(lingId, "ling", 2)])
+    when:
+      def s = store()
+    then:
+      !s.connected
+      0 * repo.updateFeatures(*_)
+      0 * repo.registerRawUpdateFeatureListener(_)
+      0 * scheduler._
+  }
+
+  def "a refresh interval of 0 or less is a validation error whatever the mode"() {
+    when:
+      store(RedisSessionStoreOptions.builder().refreshTimeoutSeconds(seconds).build())
+    then:
+      thrown(io.featurehub.client.FeatureHubValidationException)
+      0 * repo.registerRawUpdateFeatureListener(_)
+      0 * scheduler._
+    where:
+      seconds << [0, -5]
+  }
+
+  def "redis_store.attach.on_error: what FeatureHub sent while Redis was out of reach at the start is written once Redis can be read"() {
+    given:
+      captureListener()
+      def down = true
+      redis.onGet = { key -> if (down) throw new RuntimeException("connection refused") }
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+    when:
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    then:
+      redis.writes == 0
+    when: "Redis is back, and the next refresh reaches it"
+      down = false
+      s.refreshIfChanged()
+    then:
+      storedVersions() == [ling: 1L, orm: 1L]
+    when: "it is written once"
+      s.refreshIfChanged()
+    then:
+      redis.writes == 1
+  }
+
+  def "a write given up once Redis has been read is not written by a refresh, only by the next update"() {
+    given:
+      captureListener()
+      inRedis([feature(lingId, "ling", 1)])
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      def down = true
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
+    when:
+      registered.updateFeatures([feature(lingId, "ling", 2)], "featurehub-edge")
+      down = false
+      s.refreshIfChanged()
+    then:
+      redis.writes == 0
   }
 }

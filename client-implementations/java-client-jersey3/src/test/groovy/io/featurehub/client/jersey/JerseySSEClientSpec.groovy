@@ -370,7 +370,7 @@ class JerseySSEClientSpec extends Specification {
       headers == ["userkey=fred", "userkey=mary"]
   }
 
-  def "an event we fail to apply does not move the last event id on, so the server sends it again"() {
+  def "streaming-unreadable-event: after an event we can't read no last event id is sent, so the server sends every feature"() {
     given: "a connection that sends an event that applies and then one that fails"
       def submitted = []
       def events = [
@@ -399,8 +399,8 @@ class JerseySSEClientSpec extends Specification {
       stopped = false
       client.reconnect()
       submitted[1].run()
-    then: "the reconnect asks for everything after the event that applied"
-      lastEventIds == [null, "5"]
+    then: "the reconnect asks for every feature"
+      lastEventIds == [null, null]
   }
 
   def "features from a connection replaced while they were being applied don't complete the new context's wait"() {

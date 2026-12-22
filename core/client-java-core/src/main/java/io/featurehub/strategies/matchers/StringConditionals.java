@@ -67,7 +67,8 @@ final class StringConditionals {
    */
   static boolean found(String pattern, String supplied) {
     try {
-      return Pattern.compile(pattern).matcher(supplied).find();
+      final String java = JsRegex.toJava(pattern);
+      return java != null && Pattern.compile(java).matcher(supplied).find();
     } catch (PatternSyntaxException e) {
       return false;
     }

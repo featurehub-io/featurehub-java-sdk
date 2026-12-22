@@ -194,13 +194,20 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
         "key's features were evaluated for one context and are never stored");
     }
 
+    // the key only names the environment in the store: without one, it would read keys nobody writes
+    final UUID keyEnvironment = environmentIdOf(apiKey);
+    if (keyEnvironment.equals(NO_API_KEY_ENVIRONMENT_ID)) {
+      throw new FeatureHubValidationException("read-only mode needs an API key with an environment id: it names the " +
+        "environment in the store");
+    }
+
     this.noopMode = true;
     this.readOnly = true;
     this.apiKeys = Collections.singletonList(apiKey);
     this.realtimeUrl = "";
     this.edgeUrl = "";
     this.serverEvaluation = false;
-    this.environmentId = environmentIdOf(apiKey);
+    this.environmentId = keyEnvironment;
     this.edgeType = EdgeType.REST_PASSIVE;
     this.interval = Duration.ZERO;
     this.edgeUrlQuery = null;

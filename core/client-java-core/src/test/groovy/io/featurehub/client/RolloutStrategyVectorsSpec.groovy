@@ -191,4 +191,114 @@ class RolloutStrategyVectorsSpec extends Specification {
       new TestContext(repo, null).userKey('').defaultPercentageKey() == null
       new TestContext(repo, null).defaultPercentageKey() == null
   }
+
+  // --- rollout-strategies.yaml 2.1.0 ---
+
+  @Unroll
+  def "invalid_date_vectors: #d is not a date-time, so it is dropped and NOT_EQUALS does not match either"() {
+    expect:
+      !evaluate('DATETIME', 'EQUALS', [d], [d])
+      !evaluate('DATETIME', 'NOT_EQUALS', ['2000-01-01T00:00:00Z'], [d])
+    where:
+      d << ["2020-13-45", "2020-00-10", "2020-02-30", "2021-02-29", "2020-04-31", "2020-02-30T10:00:00Z",
+            "2021-05-05T24:00:00Z", "2021-05-05T10:60:00Z", "2021-05-05T23:59:60Z", "2021-05-05T10:00:00+24:00",
+            "2021-05-05T10:00:00+05:75", "2021-05-05T10:00:00+99:99"]
+  }
+
+  @Unroll
+  def "invalid_date_vectors: #d is a date-time"() {
+    expect:
+      evaluate('DATETIME', 'EQUALS', [d], [d])
+    where:
+      d << ["2020-02-29", "2021-05-05T23:59:59Z", "2021-05-05T10:00:00+23:59"]
+  }
+
+  def "an offset of 23:59 is applied: the same instant in UTC"() {
+    expect:
+      evaluate('DATETIME', 'EQUALS', ['2021-05-04T10:01:00Z'], ['2021-05-05T10:00:00+23:59'])
+      evaluate('DATETIME', 'EQUALS', ['2021-05-06T09:59:00Z'], ['2021-05-05T10:00:00-23:59'])
+  }
+
+  @Unroll
+  def "regex_vectors: #pattern against #supplied is #result, as in JavaScript"() {
+    expect:
+      evaluate('STRING', 'REGEX', [pattern], [supplied]) == result
+    where:
+      pattern          | supplied          || result
+      // rollout-strategies.yaml matchers.regex_vectors
+      '^[\\w-\\.]+$'   | 'kwong-pastry.co' || true
+      '^[\\w-.]+$'     | 'kwong-pastry.co' || true
+      '^a\\_b$'        | 'a_b'             || true
+      '^a[^]b$'        | 'a\nb'           || true
+      '^\\s$'          | '\u00a0'         || true
+      '^\\s$'          | '\ufeff'         || true
+      '^\\s$'          | '\u0085'         || false
+      '^a++$'          | 'aa'              || false
+      '^a{2}+$'        | 'aa'              || false
+      '(?i)ling'       | 'LING'            || false
+      '[]'             | 'a'               || false
+      '^[^\\S\\n]$'    | ' '               || true
+      '^[^\\S\\n]$'    | '\n'             || false
+      '^\\Z$'          | 'Z'               || true
+      '^\\a$'          | 'a'               || true
+      '^\\h$'          | 'h'               || true
+      '^[\\d-a-c]$'    | '-'               || true
+      '^[\\d-a-c]$'    | 'b'               || false
+      '^.$'            | '\r'             || false
+      '^.$'            | '\u2028'         || false
+      '^\\w$'          | '\u00e9'         || false
+      '\u00e9\\b'     | '\u00e9'         || false
+      '^[a&&b]$'       | '&'               || true
+      '^a{,2}$'        | 'a{,2}'           || true
+      // more places Java reads a JavaScript pattern differently
+      '^[\\s]$'        | '\u3000'         || true
+      '^\\S$'          | '\u00a0'         || false
+      '^\\S$'          | '\u0085'         || true
+      '^.$'            | '\u0085'         || true
+      '^ling$'         | 'ling\n'         || false
+      '^a[]b$'         | 'ab'              || false
+      '^[\\d-a-c]$'    | 'c'               || true
+      '^[\\d-a-c]$'    | '7'               || true
+      '^\\Qa$'         | 'Qa'              || true
+      '^\\p{L}$'       | 'p{L}'            || true
+      '^(?>a)$'        | 'a'               || false
+      '^a{2,1}$'       | 'aa'              || false
+      '^[z-a]$'        | 'm'               || false
+      '(ling'          | '(ling'           || false
+      '^\\x41\\u0042$' | 'AB'              || true
+      '^\\cJ$'         | '\n'             || true
+      '^\\v$'          | '\u000b'         || true
+      '^(orm)\\1$'     | 'ormorm'          || true
+      '^(?<who>ling)\\k<who>$' | 'lingling' || true
+      '^[\\b]$'        | '\b'             || true
+      '\\bkwong\\b'    | 'abu kwong'       || true
+      '^a+?$'          | 'aaa'             || true
+      '^(?:or)+m$'     | 'ororm'           || true
+      '^(?=l)ling$'    | 'ling'            || true
+      '^\\$\\.$'       | '$.'              || true
+      '^}$'            | '}'               || true
+      '^]$'            | ']'               || true
+  }
+
+
+  def "matchers.unknown: an attribute type FeatureHub adds later, read from JSON, never matches nor fails, and the other strategies still apply"() {
+    given:
+      def json = '''[{"id": "00000000-0000-4000-8000-00000000000a", "key": "keep-silent", "version": 1, "type": "BOOLEAN",
+        "value": false, "l": false, "strategies": [
+          {"id": "s1", "value": true, "attributes": [{"fieldName": "f", "type": "FUTURE_TYPE", "conditional": "EQUALS", "values": ["ling"]}]},
+          {"id": "s2", "value": true, "attributes": [{"fieldName": "userkey", "type": "STRING", "conditional": "EQUALS", "values": ["orm"]}]}
+        ]}]'''
+      def features = new io.featurehub.javascript.Jackson2ObjectMapper().readFeatureStates(json)
+      repo.updateFeatures(features, 'streaming')
+    when:
+      def ling = new TestContext(repo, null)
+      ling.attrs('f', ['ling'])
+      ling.userKey('ling')
+      def orm = new TestContext(repo, null)
+      orm.userKey('orm')
+    then:
+      features.size() == 1
+      ling.feature('keep-silent').flag == false
+      orm.feature('keep-silent').flag == true
+  }
 }

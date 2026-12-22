@@ -59,4 +59,26 @@ class ReadOnlyStoreOrderSpec extends Specification {
       redis.writes == 0
       redis.commands.every { it in ['GET', 'MGET'] }
   }
+
+  def "read_only.repository.full_sets: the stored set wins over another store's higher version, and replaces a feature made again"() {
+    given:
+      def lingId = UUID.randomUUID()
+      def stored = [feature('ling', 2, true).id(lingId)]
+      redis.values[DATA_KEY] = mapper.writeValueAsString(stored)
+      redis.values[DATA_KEY + '_sha'] = FeatureSetSha.sha(stored)
+      config = EdgeFeatureHubConfig.readOnly("default/${ENV}/ling*orm")
+      store = new RedisSessionStore(redis, config, RedisSessionStoreOptions.builder().refreshTimeoutSeconds(300).build())
+    when: "a store created later holds a higher version"
+      config.internalRepository.updateFeatures([feature('ling', 5, false).id(lingId)], 'snapshot-store')
+    then:
+      eventually { config.newContext().feature('ling').flag == true }
+    when: "ling is deleted and made again, with a new id and a low version"
+      def remade = [feature('ling', 1, false)]
+      redis.values[DATA_KEY] = mapper.writeValueAsString(remade)
+      redis.values[DATA_KEY + '_sha'] = FeatureSetSha.sha(remade)
+      store.refreshIfChanged()
+    then:
+      eventually { config.newContext().feature('ling').flag == false }
+      redis.writes == 0
+  }
 }

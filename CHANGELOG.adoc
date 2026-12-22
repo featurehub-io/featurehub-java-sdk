@@ -53,6 +53,20 @@ Changed behaviour:
   down no longer holds the repository's thread.
 - `init(timeout, unit)` throws a `FeatureHubValidationException` for a configuration mistake, rather than logging it
   and leaving a config that is never ready.
+- A feature deleted and made again with the same key (a new id, and a lower version) replaces the old one when
+  FeatureHub's next full set arrives; it was ignored until its version passed the old one's. A set holding a key twice
+  (several API keys) takes the highest version. In read-only mode the store's set replaces what is held, whatever the
+  versions.
+- After a streaming event whose features can't be read, no Last-Event-ID is sent until a full set arrives, so a
+  reconnection gets every feature again.
+- Polling a server evaluated key: asking again for a context whose request failed makes a new request, also with an
+  interval of 0.
+- `RedisSessionStore` refuses several API keys, and a refresh interval of 0 or less is a
+  `FeatureHubValidationException`. If Redis was out of reach when it started, what FeatureHub sent meanwhile is written
+  once Redis can be read. `readOnly` refuses an API key with no environment id.
+- Rollout strategies follow version 2.1.0 of the rules: a date-time offset can be up to 23:59, and REGEX patterns are
+  read as JavaScript reads them (for example `\s`, `.`, `\b`, `[^]` and `{,2}`), with patterns JavaScript rejects never
+  matching.
 - `fhConfig.close()` closes the stores, listeners and interceptors registered with the config, and stops its
   repository's threads. A repository given to `setRepository` is left for you to close.
 - `waitForReady` returns true when the connection has stopped for good but the features arrived (`Stale`), and false at

@@ -769,7 +769,7 @@ class SSEClientSpec extends Specification {
       future.done
   }
 
-  def "an event we fail to apply does not move the last event id on, so the server sends it again"() {
+  def "streaming-unreadable-event: after an event we can't read no last event id is sent, so the server sends every feature"() {
     given:
       retry.fromValue('features') >> SSEResultState.FEATURES
       client.poll()
@@ -780,7 +780,7 @@ class SSEClientSpec extends Specification {
       client.reconnect()
     then:
       1 * retry.convertSSEState(SSEResultState.FEATURES, 'bad-data', repository, _) >> { throw new RuntimeException("JSON failed") }
-      request.header("Last-Event-ID") == "5"
+      request.header("Last-Event-ID") == null
   }
 
   def "once closed, a context change or poll does not connect again and completes immediately"() {

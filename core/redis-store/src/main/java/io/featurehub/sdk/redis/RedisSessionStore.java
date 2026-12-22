@@ -110,6 +110,8 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   // a refresh found an update waiting before there was a full set: the repository still needs the stored features, so
   // it reads again as soon as the write is done
   private boolean refreshAfterWrite;
+  // Redis has been read at least once. Guarded by redisLock
+  private boolean readOnce;
 
   private final ScheduledExecutorService scheduler;
   // where FeatureHub's updates are written, null when it follows none
@@ -159,16 +161,16 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     this.shaKey = dataKey + "_sha";
     this.readOnly = config.isReadOnly();
 
+    final int interval = readOnly && !options.isRefreshTimeoutSet()
+      ? RedisSessionStoreOptions.READ_ONLY_REFRESH_TIMEOUT_SECONDS : options.getRefreshTimeoutSeconds();
+
+    // feature-store.yaml redis_store options.refreshInterval, in every mode
+    if (interval <= 0) {
+      throw new FeatureHubValidationException(String.format("the Redis store's refresh interval must be more than 0 " +
+        "seconds, not %d", interval));
+    }
+
     if (readOnly) {
-      // nothing else gives a read-only config features, so it fails rather than being logged
-      final int interval = options.isRefreshTimeoutSet() ? options.getRefreshTimeoutSeconds()
-        : RedisSessionStoreOptions.READ_ONLY_REFRESH_TIMEOUT_SECONDS;
-
-      if (interval <= 0) {
-        throw new FeatureHubValidationException(String.format("the Redis store's refresh interval must be more than 0 " +
-          "seconds in read-only mode, not %d", interval));
-      }
-
       config.sharedStoreAttached(this);
       // only to count as attached last (feature-store.yaml read_only.configuration.needs): another store created after
       // this one would replace its features, so they are given again from memory. Nothing it hears is written
@@ -200,6 +202,15 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
       return;
     }
 
+    if (config.apiKeys().size() > 1) {
+      log.error("[featurehub-sdk] the Redis store can't be used with several API keys: its Redis keys are named by one "
+        + "environment, which would be given several environments' features. It will not be used.");
+      this.connected = false;
+      this.scheduler = null;
+      this.writer = null;
+      return;
+    }
+
     this.writer = buildWriter();
 
     // before reading Redis: FeatureHub may answer meanwhile, and a streaming connection sends its full set only once
@@ -209,11 +220,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
 
     this.connected = true;
     this.scheduler = buildScheduler();
-    this.scheduler.scheduleAtFixedRate(
-      this::refreshIfChanged,
-      options.getRefreshTimeoutSeconds(),
-      options.getRefreshTimeoutSeconds(),
-      TimeUnit.SECONDS);
+    this.scheduler.scheduleAtFixedRate(this::refreshIfChanged, interval, interval, TimeUnit.SECONDS);
   }
 
   /** Whether the store attached: it does not for a server-evaluated key, or without an API key. */
@@ -285,7 +292,9 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
 
         // while holding redisLock, so features given again after another store's set can't follow newer ones. The
         // repository tells its listeners later, on its own thread, so this store hears it after letting go
-        repository.updateFeatures(read, SOURCE);
+        // the only source, so its set replaces what the repository holds whatever the versions and ids
+        // (feature-store.yaml read_only.repository.full_sets)
+        repository.updateFeatures(read, true, SOURCE);
       }
     } catch (Exception e) {
       log.warn("[featurehub-sdk] unable to read features from Redis, keeping the features held", e);
@@ -297,11 +306,18 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    * repository. It only reads: if Redis has lost the features, FeatureHub's next update writes them.
    */
   private void refresh(boolean attach) {
+    boolean firstRead = false;
+
     try {
       final List<FeatureState> notifying;
 
       synchronized (redisLock) {
         final String sha = adapter.get(shaKey);
+
+        if (!readOnce) {
+          readOnce = true;
+          firstRead = !attach;
+        }
 
         if (sha == null || (!attach && sha.equals(lastSha))) {
           return;
@@ -344,7 +360,53 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
       repository.updateFeatures(notifying, SOURCE);
     } catch (Exception e) {
       log.warn("[featurehub-sdk] unable to read features from Redis, carrying on without them", e);
+    } finally {
+      if (firstRead) {
+        writeKept();
+      }
     }
+  }
+
+  /**
+   * feature-store.yaml redis_store.attach.on_error: Redis was out of reach when the store attached, and has now been
+   * read. What FeatureHub sent meanwhile, whose write was given up, is written now rather than with its next update.
+   */
+  private void writeKept() {
+    final List<FeatureState> features;
+    final List<FeatureState> removals;
+
+    synchronized (stateLock) {
+      if (unwritten.isEmpty() && unremoved.isEmpty()) {
+        return;
+      }
+
+      features = new ArrayList<>(unwritten);
+      removals = new ArrayList<>(unremoved);
+      pending++;
+    }
+
+    inOrder(() -> {
+      synchronized (redisLock) {
+        final List<FeatureState> seen = new ArrayList<>();
+
+        final boolean done = write(features, base -> {
+          final Set<Object> removed = new HashSet<>();
+
+          for (FeatureState f : base) {
+            if (removals.stream().anyMatch(u -> same(f, u) && versionOf(f) <= versionOf(u))) {
+              removed.add(identity(f));
+            }
+          }
+
+          return removed;
+        }, seen);
+
+        if (!done) {
+          keepUnwritten(features);
+          keepUnremoved(removals);
+        }
+      }
+    });
   }
 
   // --- RawUpdateFeatureListener ---
@@ -359,7 +421,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
 
     synchronized (redisLock) {
       if (lastRead != null) {
-        repository.updateFeatures(lastRead, SOURCE);
+        repository.updateFeatures(lastRead, true, SOURCE);
       }
     }
   }

@@ -316,4 +316,48 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     then:
       1 * inner.contextChanging('userkey=chago', 'sha-chago')
   }
+
+  // featurehub-protocol.yaml polling_transport.context_changed.same_context (conformance same-context-asked-again)
+  def "after a failed request for a server evaluated context, asking for it again makes a request, and nothing else does (#mode)"() {
+    given:
+      def edge = Mock(EdgeService)
+      def repository = Mock(InternalFeatureRepository)
+      def requests = new AtomicInteger()
+      repository.getExecutor() >> executor
+      repository.getReadiness() >> Readiness.Stale // the request failed: the context's features never arrived
+      edge.isStopped() >> false
+      edge.isClientEvaluation() >> false
+      edge.needsContextChange(_, _) >>> [true, false, false]
+      edge.contextChange(_, _) >> { requests.incrementAndGet(); CompletableFuture.completedFuture(Readiness.Stale) }
+      def delegate = mode == 'passive' ? new PassivePollingDelegateEdgeService(edge, repository) :
+        new BasePollingDelegateEdgeService(edge, repository) {}
+    when:
+      delegate.contextChange('userkey=ling', 'sha-ling').get(5, TimeUnit.SECONDS)
+      Thread.sleep(100)
+    then:
+      requests.get() == 1
+    when: "the application asks for it again"
+      delegate.contextChange('userkey=ling', 'sha-ling').get(5, TimeUnit.SECONDS)
+      Thread.sleep(100)
+    then:
+      requests.get() == 2
+    where:
+      mode << ['active', 'passive']
+  }
+
+  def "a client evaluated context asked for again after a failed request makes no request: it is never sent"() {
+    given:
+      def edge = Mock(EdgeService)
+      def repository = Mock(InternalFeatureRepository)
+      repository.getExecutor() >> executor
+      repository.getReadiness() >> Readiness.NotReady
+      edge.isStopped() >> false
+      edge.isClientEvaluation() >> true
+      edge.needsContextChange(_, _) >> false
+      def delegate = new BasePollingDelegateEdgeService(edge, repository) {}
+    when:
+      delegate.contextChange(null, '0').get(5, TimeUnit.SECONDS)
+    then:
+      0 * edge.contextChange(_, _)
+  }
 }

@@ -11,7 +11,9 @@ import io.featurehub.sse.model.SSEResultState;
 import io.featurehub.strategies.matchers.MatcherRegistry;
 import io.featurehub.strategies.percentage.PercentageMumurCalculator;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,6 +31,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class ClientFeatureRepository implements InternalFeatureRepository {
+  /**
+   * The sources of the feature stores (feature-store.yaml raw_feature_updates.sources): every other source, FeatureHub
+   * among them, is the source of the features.
+   */
+  public static final Set<String> STORE_SOURCES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+    "redis-store", "local-yaml-store", "local-session-store", "memcache-store", "snapshot-store")));
+
   private static class Callback<T> implements RepositoryEventHandler {
     private final List<Callback<T>> handlers;
     public final Consumer<T> callback;
@@ -309,13 +318,15 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     boolean changed = false;
     final Set<String> keys = new HashSet<>();
     final List<io.featurehub.sse.model.FeatureState> valid = new ArrayList<>(states.size());
+    // a full set from the source, not a store's, replaces a held feature with its key and another id
+    final boolean fromSource = !STORE_SOURCES.contains(source);
 
-    for (io.featurehub.sse.model.FeatureState fs : states) {
+    for (io.featurehub.sse.model.FeatureState fs : oneForEachKey(states, fromSource)) {
       // an invalid feature is not applied, and its key counts as not in the set
       if (validFeature(fs, source)) {
         keys.add(fs.getKey());
         valid.add(fs);
-        changed = updateFeatureInternal(fs, force, source) || changed;
+        changed = updateFeatureInternal(fs, force, fromSource, source) || changed;
       }
     }
 
@@ -593,7 +604,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       return false;
     }
 
-    boolean changed = updateFeatureInternal(featureState, force, source);
+    boolean changed = updateFeatureInternal(featureState, force, false, source);
     tellRawListeners(l -> l.updateFeature(featureState, source));
 
     if (changed && hasReceivedInitialState) {
@@ -603,9 +614,63 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     return changed;
   }
 
+  /**
+   * featurehub-protocol.yaml repository.update_rule_other_feature: a set can hold a key twice with different ids (from
+   * several API keys' environments). Applied in turn, each would replace the other on every poll, so one is taken for
+   * each key: from the source the highest version, and the last of those with the same version; from a store, whose
+   * set is one environment's, the last in the array, as a store appends the one made again. A key with a feature that
+   * has no id is left to the update rule.
+   */
+  private static List<io.featurehub.sse.model.FeatureState> oneForEachKey(
+      List<io.featurehub.sse.model.FeatureState> states, boolean fromSource) {
+    final Map<String, io.featurehub.sse.model.FeatureState> chosen = new HashMap<>();
+    final Set<String> twice = new HashSet<>();
+    final Set<String> withoutId = new HashSet<>();
+
+    for (io.featurehub.sse.model.FeatureState fs : states) {
+      if (fs == null || fs.getKey() == null) {
+        continue;
+      }
+
+      if (fs.getId() == null) {
+        withoutId.add(fs.getKey());
+      }
+
+      final io.featurehub.sse.model.FeatureState other = chosen.get(fs.getKey());
+
+      if (other == null) {
+        chosen.put(fs.getKey(), fs);
+      } else {
+        twice.add(fs.getKey());
+        final long version = fs.getVersion() == null ? -1 : fs.getVersion();
+        final long otherVersion = other.getVersion() == null ? -1 : other.getVersion();
+
+        if (!fromSource || version >= otherVersion) {
+          chosen.put(fs.getKey(), fs);
+        }
+      }
+    }
+
+    if (twice.isEmpty()) {
+      return states;
+    }
+
+    final List<io.featurehub.sse.model.FeatureState> result = new ArrayList<>(states.size());
+
+    for (io.featurehub.sse.model.FeatureState fs : states) {
+      if (fs == null || fs.getKey() == null || !twice.contains(fs.getKey()) || withoutId.contains(fs.getKey())
+          || chosen.get(fs.getKey()) == fs) {
+        result.add(fs);
+      }
+    }
+
+    return result;
+  }
+
   private boolean updateFeatureInternal(
       @NotNull io.featurehub.sse.model.FeatureState featureState,
       boolean force,
+      boolean fullSetFromSource,
       @NotNull String source) {
     FeatureStateBase<?> holder = features.get(featureState.getKey());
     if (holder == null) {
@@ -619,7 +684,13 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       final io.featurehub.sse.model.FeatureState held = holder.feature.fs;
       long existingVersion = held.getVersion() == null ? -1 : held.getVersion();
       long newVersion = featureState.getVersion() == null ? -1 : featureState.getVersion();
-      if (existingVersion > newVersion
+      // featurehub-protocol.yaml repository.update_rule_other_feature: a feature's id never changes, so in a full set
+      // from the source one with the key and another id is another feature (the held one was deleted and made again),
+      // which replaces it whatever the versions. A store's set may be out of date, and a single feature may be a late
+      // update to the old one, so for those the update rule applies.
+      final boolean otherFeature = fullSetFromSource && held.getId() != null && featureState.getId() != null
+          && !held.getId().equals(featureState.getId());
+      if ((existingVersion > newVersion && !otherFeature)
           || (newVersion == existingVersion
               && !FeatureStateUtils.changed(held.getValue(), featureState.getValue())
               && Objects.equals(held.getV(), featureState.getV())

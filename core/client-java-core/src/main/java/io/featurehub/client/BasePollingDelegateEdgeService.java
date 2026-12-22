@@ -79,7 +79,27 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
     }
 
     if (!needed) {
-      return repo.getReadiness() == Readiness.Ready ? CompletableFuture.completedFuture(Readiness.Ready) : retry();
+      if (repo.getReadiness() == Readiness.Ready) {
+        return CompletableFuture.completedFuture(Readiness.Ready);
+      }
+
+      // featurehub-protocol.yaml polling_transport.context_changed.same_context: the context's request failed, and the
+      // application has asked for it again, so it is asked for again, whatever the mode and with an interval of 0 too.
+      // A client evaluated context is never sent, so for it this only makes sure polling has started.
+      if (!edgeService.isClientEvaluation()) {
+        synchronized (edgeService) {
+          if (requester == null) {
+            requester = me;
+            fetchingContext = contextSha;
+          } else {
+            return waitForRequest();
+          }
+        }
+
+        return submit(me, () -> request(change));
+      }
+
+      return retry();
     }
 
     log.trace("[featurehubsdk] poll requires a context header change");

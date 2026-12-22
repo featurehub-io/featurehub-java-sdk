@@ -58,7 +58,7 @@ class ReadOnlyConfigSpec extends Specification {
     then:
       thrown(FeatureHubValidationException)
     where:
-      key << [null, '', '   ', SERVER_KEY]
+      key << [null, '', '   ', SERVER_KEY, 'ling*orm', 'default/not-an-environment/ling*orm']
   }
 
   def "read-only-refuses: an API key and no host, with read-only not asked for, is still an error"() {

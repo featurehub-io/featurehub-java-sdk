@@ -52,6 +52,9 @@ public class StreamingConnectionTracker<S> {
   // FeatureHub told us the environment is stale (edge.stale): we stop, and it is not a failure
   private volatile boolean environmentStale;
   @Nullable private String lastEventId;
+  // an event's features couldn't be read (featurehub-protocol.yaml last_event_id.unreadable_events): no event id is
+  // kept until a full set has been applied, so the next connection gets every feature again
+  private boolean eventLost;
   // have we had features (or been told we can't have them) for the current context? Until we have, server evaluated
   // callers must wait. A reconnect doesn't change this, the features we have are still for this context.
   private boolean contextHasFeatures;
@@ -274,11 +277,18 @@ public class StreamingConnectionTracker<S> {
       return true;
     }
 
+    final boolean carriesFeatures = state == SSEResultState.FEATURES || state == SSEResultState.FEATURE ||
+      state == SSEResultState.DELETE_FEATURE;
+
     // some libraries (e.g. Jersey) give an event with no data as empty rather than null
-    if ((data == null || data.isEmpty()) && (state == SSEResultState.FEATURES || state == SSEResultState.FEATURE ||
-      state == SSEResultState.DELETE_FEATURE || state == SSEResultState.CONFIG)) {
+    if ((data == null || data.isEmpty()) && (carriesFeatures || state == SSEResultState.CONFIG)) {
       // there is nothing to apply, so it mustn't count as the context's features arriving, nor be resumed from
       log.debug("[featurehub-sdk] ignoring {} event with no data", type);
+
+      if (carriesFeatures) {
+        lostEvent(connection);
+      }
+
       return true;
     }
 
@@ -341,6 +351,11 @@ public class StreamingConnectionTracker<S> {
       // those waiting keep waiting, as we still don't have the context's features (releasing them now would have them
       // evaluate another context's values). They are released when the features arrive or the connection goes.
       log.error("[featurehub-sdk] failed to decode packet {}:{}", type, data, e);
+
+      if (carriesFeatures) {
+        lostEvent(connection);
+      }
+
       return true;
     } catch (LinkageError e) {
       log.error("[featurehub-sdk] You appear to have the wrong version of a library FeatureHub uses (e.g. Jackson) in " +
@@ -357,15 +372,33 @@ public class StreamingConnectionTracker<S> {
 
     // only record the id once the event has been applied, so if we failed to apply it a reconnect has the server send
     // it again
-    if (id != null) {
-      synchronized (lock) {
-        if (current == connection) {
+    synchronized (lock) {
+      if (current == connection) {
+        if (state == SSEResultState.FEATURES) {
+          eventLost = false;
+        }
+
+        if (id != null && !eventLost) {
           lastEventId = id;
         }
       }
     }
 
     return true;
+  }
+
+  /**
+   * An event whose features couldn't be read has not been received: sending its id, or a later one's, would tell Edge
+   * the SDK has that change. No id is kept until a full set has been applied, so the next connection gets every
+   * feature. It doesn't reconnect early for this.
+   */
+  private void lostEvent(@NotNull Connection<S> connection) {
+    synchronized (lock) {
+      if (current == connection) {
+        eventLost = true;
+        lastEventId = null;
+      }
+    }
   }
 
   /**
@@ -616,6 +649,7 @@ public class StreamingConnectionTracker<S> {
         contextSha = sha;
         // the context has changed, so the server's event stream is no longer the one we were following
         lastEventId = null;
+        eventLost = false;
         contextHasFeatures = false;
         receivedFeatures = false;
 
