@@ -1,6 +1,7 @@
 package io.featurehub.sdk.redis;
 
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.FeatureHubValidationException;
 import io.featurehub.client.FeatureSetSha;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.RawUpdateFeatureListener;
@@ -14,6 +15,7 @@ import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.UnifiedJedis;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -21,6 +23,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -31,10 +36,17 @@ import java.util.function.Function;
  * each process starts with them, and receives the updates the others write even if its own FeatureHub connection
  * fails.
  *
- * <p>Creating the store attaches it: it loads whatever features Redis holds into the repository (source
- * {@value SOURCE}), so the repository is ready straight away, then follows the repository's raw feature updates from
- * every other source and writes them back, and every {@code refreshTimeoutSeconds} checks for features other
- * processes have written.
+ * <p>Creating the store attaches it: it follows the repository's raw feature updates from FeatureHub (not another
+ * store's) and writes them to Redis, then loads whatever features Redis holds into the repository (source
+ * {@value SOURCE}), so the repository is ready straight away, unless FeatureHub's arrived first. Every
+ * {@code refreshTimeoutSeconds} it checks for features other processes have written; a refresh only reads, and never
+ * takes from the repository features FeatureHub has sent that are waiting to be written, or could not be.
+ *
+ * <p>With a read-only config ({@code EdgeFeatureHubConfig.readOnly}, feature-store.yaml read_only) it only reads:
+ * it loads the stored features at the start and then every {@code refreshTimeoutSeconds} (5 unless given), reading the
+ * features and their SHA together, and never writes. It follows the repository's updates only to give the features it
+ * last read again after another store's full set (a YAML store created after it), so they win whatever the order.
+ * Features it can't read, a Redis that fails or has lost its features change nothing. The config closes it.
  *
  * <p>It refuses to attach (logs an error and does nothing) for a server-evaluated key, whose features were evaluated
  * for one context and must not be shared, and without an API key, as the Redis keys are named by its environment.
@@ -65,12 +77,43 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   private final String dataKey;
   private final String shaKey;
   private final boolean connected;
+  // read-only mode (feature-store.yaml read_only): it only reads, and follows nothing
+  private final boolean readOnly;
+  // read-only mode: the features last read, given again after another store's full set. Guarded by redisLock
+  private List<FeatureState> lastRead;
+  // only FeatureHub's features are shared: not those this store loaded, nor another store's (a local YAML file, say)
+  private static final Set<String> STORE_SOURCES = new HashSet<>(Arrays.asList(
+    SOURCE, "local-yaml-store", "local-session-store", "memcache-store", "snapshot-store"));
+
+  private final InternalFeatureRepository repository;
   // every Redis operation of this store runs while holding this, so they happen one at a time
   private final Object redisLock = new Object();
-  // the SHA and features this store last read from Redis or wrote there
+  // the SHA of the features this store last read from Redis or wrote there; null at first, and while the repository
+  // lacks something Redis has (feature-store.yaml redis_store.write.undelivered), so the next refresh gives it them
   private volatile String lastSha;
-  private List<FeatureState> lastFeatures = Collections.emptyList();
+  // the features this store last read from Redis or wrote there, null until it has: what the features a full set
+  // leaves out are judged against. Guarded by redisLock
+  private List<FeatureState> lastFeatures;
+
+  // guards known, unwritten and pending, which change as soon as an update arrives, before it waits for redisLock
+  private final Object stateLock = new Object();
+  // the features this process has, from FeatureHub or Redis, whether or not they have reached Redis: null until there
+  // has been a full set
+  private List<FeatureState> known;
+  // FeatureHub's features whose write was given up, which a refresh must not take from the repository
+  private List<FeatureState> unwritten = new ArrayList<>();
+  // features FeatureHub has deleted (or a full set left out) whose removal was given up, with the version this process
+  // last saw: until forgotten, a stored copy of that version or older counts as not there
+  private List<FeatureState> unremoved = new ArrayList<>();
+  // FeatureHub's updates waiting to be written
+  private int pending;
+  // a refresh found an update waiting before there was a full set: the repository still needs the stored features, so
+  // it reads again as soon as the write is done
+  private boolean refreshAfterWrite;
+
   private final ScheduledExecutorService scheduler;
+  // where FeatureHub's updates are written, null when it follows none
+  private final Executor writer;
 
   // --- public constructors ---
 
@@ -110,14 +153,41 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
       throw new RuntimeException("We must have a repository to connect to");
     }
 
+    this.repository = repo;
+
     this.dataKey = options.getPrefix() + "_" + config.getEnvironmentId();
     this.shaKey = dataKey + "_sha";
+    this.readOnly = config.isReadOnly();
+
+    if (readOnly) {
+      // nothing else gives a read-only config features, so it fails rather than being logged
+      final int interval = options.isRefreshTimeoutSet() ? options.getRefreshTimeoutSeconds()
+        : RedisSessionStoreOptions.READ_ONLY_REFRESH_TIMEOUT_SECONDS;
+
+      if (interval <= 0) {
+        throw new FeatureHubValidationException(String.format("the Redis store's refresh interval must be more than 0 " +
+          "seconds in read-only mode, not %d", interval));
+      }
+
+      config.sharedStoreAttached(this);
+      // only to count as attached last (feature-store.yaml read_only.configuration.needs): another store created after
+      // this one would replace its features, so they are given again from memory. Nothing it hears is written
+      repo.registerRawUpdateFeatureListener(this);
+      readOnlyRefresh();
+
+      this.connected = true;
+      this.writer = null;
+      this.scheduler = buildScheduler();
+      this.scheduler.scheduleAtFixedRate(this::refreshIfChanged, interval, interval, TimeUnit.SECONDS);
+      return;
+    }
 
     if (config.isServerEvaluation()) {
       log.error("[featurehub-sdk] the Redis store can't be used with a server-evaluated API key: its features are "
         + "evaluated for one context and must not be shared. It will not be used.");
       this.connected = false;
       this.scheduler = null;
+      this.writer = null;
       return;
     }
 
@@ -126,12 +196,16 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
         + "environment, so features from different places would be mixed up. It will not be used.");
       this.connected = false;
       this.scheduler = null;
+      this.writer = null;
       return;
     }
 
-    loadFromRedis(repo);
+    this.writer = buildWriter();
 
+    // before reading Redis: FeatureHub may answer meanwhile, and a streaming connection sends its full set only once
     repo.registerRawUpdateFeatureListener(this);
+
+    refresh(true);
 
     this.connected = true;
     this.scheduler = buildScheduler();
@@ -147,6 +221,16 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     return connected;
   }
 
+  // visible for testing: FeatureHub's updates are written on this, one at a time and in order, so that a write
+  // waiting to be tried again doesn't hold the repository's thread
+  Executor buildWriter() {
+    return Executors.newSingleThreadExecutor(r -> {
+      Thread t = new Thread(r, "redis-store-write");
+      t.setDaemon(true);
+      return t;
+    });
+  }
+
   // visible for testing
   ScheduledExecutorService buildScheduler() {
     return Executors.newSingleThreadScheduledExecutor(r -> {
@@ -158,29 +242,23 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
 
   // --- load and refresh ---
 
-  /** At attach: read the sha key and, if it is set, load the features. */
-  private void loadFromRedis(@NotNull InternalFeatureRepository repo) {
-    try {
-      synchronized (redisLock) {
-        final String sha = adapter.get(shaKey);
-        lastSha = sha;
-
-        if (sha != null) {
-          load(repo);
-        }
-      }
-    } catch (Exception e) {
-      log.error("[featurehub-sdk] unable to read features from Redis, carrying on without them", e);
+  /** Every refreshInterval: if another process has written (the sha has changed), load the features. */
+  void refreshIfChanged() {
+    if (readOnly) {
+      readOnlyRefresh();
+    } else {
+      refresh(false);
     }
   }
 
-  /** Every refreshInterval: if another process has written (the sha has changed), load the features. */
-  void refreshIfChanged() {
+  /**
+   * Read-only mode (feature-store.yaml read_only.refresh): if the sha has changed, the features and their sha are read
+   * together and given to the repository. Features that are missing or unreadable change nothing, and are looked for
+   * again next time; so does a store that fails, or has lost its features: the repository keeps what it has.
+   */
+  private void readOnlyRefresh() {
     try {
-      final InternalFeatureRepository repo = config.getInternalRepository();
-      if (repo == null) {
-        return;
-      }
+      final List<FeatureState> read;
 
       synchronized (redisLock) {
         final String sha = adapter.get(shaKey);
@@ -189,28 +267,102 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
           return;
         }
 
-        lastSha = sha;
-        load(repo);
+        final String[] both = adapter.readTogether(dataKey, shaKey);
+
+        if (both[1] == null || both[1].equals(lastSha)) {
+          return;
+        }
+
+        read = parseFeatures(both[0], repository);
+
+        if (read == null) {
+          return;
+        }
+
+        lastSha = both[1];
+        lastRead = read;
+        log.debug("[featurehub-sdk] read {} feature(s) from Redis key '{}'", read.size(), dataKey);
+
+        // while holding redisLock, so features given again after another store's set can't follow newer ones. The
+        // repository tells its listeners later, on its own thread, so this store hears it after letting go
+        repository.updateFeatures(read, SOURCE);
       }
     } catch (Exception e) {
-      log.warn("[featurehub-sdk] error checking Redis for features other processes wrote", e);
+      log.warn("[featurehub-sdk] unable to read features from Redis, keeping the features held", e);
     }
   }
 
-  // holding redisLock
-  private void load(@NotNull InternalFeatureRepository repo) {
-    final List<FeatureState> features = parseFeatures(adapter.get(dataKey), repo);
+  /**
+   * Reads the features Redis holds, if they have changed (or, at attach, whatever there is), and gives them to the
+   * repository. It only reads: if Redis has lost the features, FeatureHub's next update writes them.
+   */
+  private void refresh(boolean attach) {
+    try {
+      final List<FeatureState> notifying;
 
-    if (features == null) {
-      return; // unreadable JSON is ignored
+      synchronized (redisLock) {
+        final String sha = adapter.get(shaKey);
+
+        if (sha == null || (!attach && sha.equals(lastSha))) {
+          return;
+        }
+
+        final List<FeatureState> read = parseFeatures(adapter.get(dataKey), repository);
+
+        if (read == null) {
+          lastSha = sha; // unreadable JSON is ignored until another process writes
+          return;
+        }
+
+        lastFeatures = read;
+        log.debug("[featurehub-sdk] read {} feature(s) from Redis key '{}'", read.size(), dataKey);
+
+        synchronized (stateLock) {
+          final List<FeatureState> features = withoutUnremoved(read);
+
+          // what Redis has, as it is or newer, need no longer be kept
+          unwritten.removeIf(u -> features.stream().anyMatch(f -> sameVersionOrNewer(f, u)));
+
+          // FeatureHub has sent something these could replace (at attach, its full set came first): the write it is
+          // waiting for finds whether they have anything the repository lacks
+          if (pending > 0 || (attach && known != null)) {
+            // a single update, so the repository still needs these: as soon as the write is done
+            if (known == null) {
+              refreshAfterWrite = true;
+            }
+
+            return;
+          }
+
+          notifying = merge(unwritten, features, Collections.emptySet());
+          known = notifying;
+        }
+
+        lastSha = sha;
+      }
+
+      repository.updateFeatures(notifying, SOURCE);
+    } catch (Exception e) {
+      log.warn("[featurehub-sdk] unable to read features from Redis, carrying on without them", e);
     }
-
-    lastFeatures = features;
-    log.debug("[featurehub-sdk] loaded {} feature(s) from Redis key '{}'", features.size(), dataKey);
-    repo.updateFeatures(features, SOURCE);
   }
 
   // --- RawUpdateFeatureListener ---
+
+  /**
+   * Read-only mode: another store's full set replaced the features this one read, so they are given again, from
+   * memory, as if this store had attached last (feature-store.yaml read_only.configuration.needs). Its own, the
+   * application's and FeatureHub's are left alone, and nothing is written.
+   */
+  private void againAfter(@NotNull String source) {
+    if (SOURCE.equals(source) || follows(source)) return;
+
+    synchronized (redisLock) {
+      if (lastRead != null) {
+        repository.updateFeatures(lastRead, SOURCE);
+      }
+    }
+  }
 
   /**
    * A full set: written, removing the features this store last saw in Redis that it leaves out (one another process
@@ -218,31 +370,74 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    */
   @Override
   public void updateFeatures(@NotNull List<FeatureState> features, @NotNull String source) {
-    if (SOURCE.equals(source)) return;
+    if (readOnly) {
+      againAfter(source);
+      return;
+    }
 
-    synchronized (redisLock) {
-      final Set<Object> incoming = new HashSet<>();
-      features.forEach(f -> incoming.add(identity(f)));
+    if (!follows(source)) return;
 
-      final Set<Object> removed = new HashSet<>();
-      for (FeatureState last : lastFeatures) {
-        if (!incoming.contains(identity(last))) {
-          removed.add(identity(last));
-        }
+    final Set<Object> incoming = new HashSet<>();
+    features.forEach(f -> incoming.add(identity(f)));
+    // what FeatureHub had sent that this set leaves out, at the version it was sent: if the removal is given up, a
+    // stored copy of that version must not come back
+    final List<FeatureState> left = new ArrayList<>();
+
+    synchronized (stateLock) {
+      if (known != null) {
+        known.stream().filter(k -> !incoming.contains(identity(k))).forEach(left::add);
       }
 
-      write(features, stored -> removed);
+      known = new ArrayList<>(features);
+      unwritten = new ArrayList<>();
+      unremoved.removeIf(u -> features.stream().anyMatch(f -> same(f, u)));
+      pending++;
     }
+
+    inOrder(() -> {
+      synchronized (redisLock) {
+        final List<FeatureState> missing = new ArrayList<>();
+        for (FeatureState last : lastFeatures == null ? Collections.<FeatureState>emptyList() : lastFeatures) {
+          if (!incoming.contains(identity(last))) {
+            missing.add(last);
+          }
+        }
+
+        final Set<Object> removed = new HashSet<>();
+        missing.forEach(m -> removed.add(identity(m)));
+
+        final List<FeatureState> removingSeen = new ArrayList<>();
+
+        if (!write(features, base -> removed, removingSeen)) {
+          keepUnwritten(features);
+          left.addAll(missing);
+          left.addAll(removingSeen);
+          keepUnremoved(left);
+        }
+      }
+    });
   }
 
-  /** One feature: written, removing nothing. */
+  /** One feature: written, removing nothing. With Redis empty it is written with the whole set, never alone. */
   @Override
   public void updateFeature(@NotNull FeatureState feature, @NotNull String source) {
-    if (SOURCE.equals(source)) return;
+    if (readOnly || !follows(source)) return;
 
-    synchronized (redisLock) {
-      write(Collections.singletonList(feature), stored -> Collections.emptySet());
+    synchronized (stateLock) {
+      if (known != null) {
+        known = merge(Collections.singletonList(feature), known, Collections.emptySet());
+      }
+      unremoved.removeIf(u -> same(feature, u));
+      pending++;
     }
+
+    inOrder(() -> {
+      synchronized (redisLock) {
+        if (!write(Collections.singletonList(feature), base -> Collections.emptySet(), new ArrayList<>())) {
+          keepUnwritten(Collections.singletonList(feature));
+        }
+      }
+    });
   }
 
   /**
@@ -251,22 +446,102 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    */
   @Override
   public void deleteFeature(@NotNull FeatureState feature, @NotNull String source) {
-    if (SOURCE.equals(source)) return;
+    if (readOnly || !follows(source)) return;
 
-    synchronized (redisLock) {
-      write(Collections.emptyList(), stored -> {
-        final Set<Object> removed = new HashSet<>();
+    final List<FeatureState> seen = new ArrayList<>();
+    seen.add(feature);
 
-        for (FeatureState s : stored) {
-          if (feature.getId() != null ? feature.getId().equals(s.getId())
-                : (feature.getKey() != null && feature.getKey().equals(s.getKey()))) {
-            removed.add(identity(s));
-          }
+    synchronized (stateLock) {
+      if (known != null) {
+        known.stream().filter(k -> same(k, feature)).forEach(seen::add);
+        known = without(known, feature);
+      }
+      unwritten = without(unwritten, feature);
+      pending++;
+    }
+
+    inOrder(() -> {
+      synchronized (redisLock) {
+        if (lastFeatures != null) {
+          lastFeatures.stream().filter(l -> same(l, feature)).forEach(seen::add);
         }
 
-        return removed;
+        final boolean done = write(Collections.emptyList(), base -> {
+          final Set<Object> removed = new HashSet<>();
+
+          for (FeatureState s : base) {
+            if (same(s, feature)) {
+              removed.add(identity(s));
+            }
+          }
+
+          return removed;
+        }, seen);
+
+        if (!done) {
+          keepUnremoved(seen);
+        }
+      }
+    });
+  }
+
+  /**
+   * Writes an update on the store's own thread, after those before it, and then counts it as written. Retrying a write
+   * Redis refused can take a while, and must not hold the repository's thread, which tells its listeners.
+   */
+  private void inOrder(@NotNull Runnable write) {
+    try {
+      writer.execute(() -> {
+        try {
+          write.run();
+        } finally {
+          written();
+        }
       });
+    } catch (RejectedExecutionException e) {
+      // closed
+      written();
     }
+  }
+
+  /** An update has been written, or given up: if a refresh is waiting for it, it reads Redis now. */
+  private void written() {
+    final boolean refreshNow;
+
+    synchronized (stateLock) {
+      pending--;
+      refreshNow = pending == 0 && refreshAfterWrite;
+
+      if (refreshNow) {
+        refreshAfterWrite = false;
+      }
+    }
+
+    if (refreshNow) {
+      refresh(false);
+    }
+  }
+
+  /** What could not be removed, not what FeatureHub has sent again since, with the version last seen of each. */
+  private void keepUnremoved(@NotNull List<FeatureState> features) {
+    synchronized (stateLock) {
+      for (FeatureState f : features) {
+        if (known == null || known.stream().noneMatch(k -> same(k, f))) {
+          unremoved.add(f);
+        }
+      }
+    }
+  }
+
+  // holding stateLock: a stored copy of a feature whose removal was given up counts as not there, unless it is newer
+  private @NotNull List<FeatureState> withoutUnremoved(@NotNull List<FeatureState> features) {
+    if (unremoved.isEmpty()) {
+      return features;
+    }
+
+    final List<FeatureState> result = new ArrayList<>(features);
+    result.removeIf(f -> unremoved.stream().anyMatch(u -> same(f, u) && versionOf(f) <= versionOf(u)));
+    return result;
   }
 
   @Override
@@ -274,82 +549,159 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     if (scheduler != null) {
       scheduler.shutdownNow();
     }
+
+    if (writer instanceof ExecutorService) {
+      ((ExecutorService) writer).shutdownNow();
+    }
+  }
+
+  private static boolean follows(@NotNull String source) {
+    return !STORE_SOURCES.contains(source);
+  }
+
+  // by id if there is one: a feature made again with the same key has a new id, and is another feature
+  private static boolean same(@NotNull FeatureState f, @NotNull FeatureState deleted) {
+    return deleted.getId() != null ? deleted.getId().equals(f.getId())
+      : (deleted.getKey() != null && deleted.getKey().equals(f.getKey()));
+  }
+
+  private static @NotNull List<FeatureState> without(@NotNull List<FeatureState> features, @NotNull FeatureState gone) {
+    final List<FeatureState> result = new ArrayList<>(features);
+    result.removeIf(f -> same(f, gone));
+    return result;
+  }
+
+  private static boolean sameVersionOrNewer(@NotNull FeatureState f, @NotNull FeatureState than) {
+    return identity(f).equals(identity(than)) && versionOf(f) >= versionOf(than);
+  }
+
+  /** FeatureHub's features that could not be written (not those it has deleted since), for a refresh to keep. */
+  private void keepUnwritten(@NotNull List<FeatureState> features) {
+    synchronized (stateLock) {
+      final List<FeatureState> held = new ArrayList<>();
+
+      for (FeatureState f : features) {
+        if (known == null || known.stream().anyMatch(k -> identity(k).equals(identity(f)))) {
+          held.add(f);
+        }
+      }
+
+      unwritten = merge(held, unwritten, Collections.emptySet());
+    }
   }
 
   // --- write ---
 
   /**
-   * Writes the incoming features, removing the ones {@code removing} picks from what Redis holds; holding redisLock.
-   * A write another process interrupted is tried again after the backoff, up to retryUpdateCount times.
+   * Writes the incoming features, removing the ones {@code removing} picks from what it is merged with, holding
+   * redisLock. That is what Redis holds or, if it holds nothing, the whole set this process knows of (never a lone
+   * feature); with neither nothing is written. A write that another process interrupted, or that failed, is tried
+   * again after the backoff, up to retryUpdateCount times.
+   *
+   * @return false if it was given up
    */
-  private void write(@NotNull List<FeatureState> incoming,
-                     @NotNull Function<List<FeatureState>, Set<Object>> removing) {
-    final InternalFeatureRepository repo = config.getInternalRepository();
-    if (repo == null) return;
+  private boolean write(@NotNull List<FeatureState> incoming,
+                        @NotNull Function<List<FeatureState>, Set<Object>> removing,
+                        @NotNull List<FeatureState> removingSeen) {
+    Exception failure = null;
 
     for (int attempt = 0; attempt < options.getRetryUpdateCount(); attempt++) {
-      final Object[] written = new Object[2];
-
-      final boolean done;
-      try {
-        done = adapter.watchedUpdate(dataKey, shaKey, current -> {
-          final String currentSha = current[1];
-          final List<FeatureState> stored = currentSha == null ? null : parseFeatures(current[0], repo);
-          final Set<Object> removed = removing.apply(stored == null ? Collections.emptyList() : stored);
-
-          if (stored == null && incoming.isEmpty()) {
-            // Redis holds nothing and there is nothing to add
-            return null;
-          }
-
-          final List<FeatureState> toWrite = stored == null ? new ArrayList<>(incoming) : merge(incoming, stored, removed);
-          final String sha = FeatureSetSha.sha(toWrite);
-
-          written[0] = sha;
-          written[1] = toWrite;
-
-          if (sha.equals(currentSha)) {
-            // nothing changes: ours are the same, or all older
-            return null;
-          }
-
-          final String json = serializeFeatures(toWrite, repo);
-          if (json == null) {
-            written[0] = null;
-            return null;
-          }
-
-          return new String[] {json, sha};
-        });
-      } catch (Exception e) {
-        log.error("[featurehub-sdk] unable to write features to Redis", e);
-        return;
-      }
-
-      if (done) {
-        if (written[0] != null) {
-          lastSha = (String) written[0];
-          @SuppressWarnings("unchecked")
-          final List<FeatureState> features = (List<FeatureState>) written[1];
-          lastFeatures = features;
-        }
-
-        return;
-      }
-
-      // another process wrote in between
-      if (attempt < options.getRetryUpdateCount() - 1) {
+      if (attempt > 0) {
         try {
           Thread.sleep(options.getBackoffTimeoutMs());
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
-          return;
+          return false;
         }
+      }
+
+      final Object[] written = new Object[2];
+
+      try {
+        final boolean done = adapter.watchedUpdate(dataKey, shaKey, current -> {
+          written[0] = null;
+          final String currentSha = current[1];
+          final List<FeatureState> held = currentSha == null ? null : parseFeatures(current[0], repository);
+          final List<FeatureState> stored;
+          final List<FeatureState> base;
+
+          synchronized (stateLock) {
+            // what could not be removed before is left out, which removes it
+            stored = held == null ? null : withoutUnremoved(held);
+            base = stored != null ? stored : (known != null ? known : lastFeatures);
+          }
+
+          if (base == null) {
+            // Redis holds nothing and this process has no full set: never write a lone feature as the whole set
+            return null;
+          }
+
+          final Set<Object> removed = removing.apply(base);
+
+          // the stored copies it is removing, which may be newer than this process has seen: if the write is given up,
+          // a refresh must not bring them back
+          if (stored != null) {
+            stored.stream().filter(f -> removed.contains(identity(f))).forEach(removingSeen::add);
+          }
+
+          if (incoming.isEmpty() && removed.isEmpty()) {
+            return null;
+          }
+
+          final List<FeatureState> toWrite = merge(incoming, base, removed);
+          final String sha = FeatureSetSha.sha(toWrite);
+
+          // a sha can outlive the features it is for
+          if (stored != null && sha.equals(currentSha)) {
+            // nothing changes: ours are the same, or all older
+            written[0] = sha;
+            written[1] = toWrite;
+            return null;
+          }
+
+          final String json = serializeFeatures(toWrite, repository);
+          if (json == null) {
+            return null;
+          }
+
+          written[0] = sha;
+          written[1] = toWrite;
+          return new String[] {json, sha};
+        });
+
+        if (done) {
+          if (written[0] != null) {
+            @SuppressWarnings("unchecked")
+            final List<FeatureState> features = (List<FeatureState>) written[1];
+            wrote((String) written[0], features);
+          }
+
+          return true;
+        }
+
+        failure = null; // another process wrote in between
+      } catch (Exception e) {
+        failure = e;
+        log.warn("[featurehub-sdk] unable to write features to Redis, trying again", e);
       }
     }
 
-    log.error("[featurehub-sdk] gave up writing features to Redis after {} attempts: other processes kept writing",
-      options.getRetryUpdateCount());
+    log.error("[featurehub-sdk] gave up writing features to Redis after {} attempts", options.getRetryUpdateCount(),
+      failure);
+    return false;
+  }
+
+  /** What Redis now holds, which it may have had already. */
+  private void wrote(@NotNull String sha, @NotNull List<FeatureState> features) {
+    synchronized (stateLock) {
+      // merged with what another process wrote, it may have features that the repository lacks: the next refresh
+      // gives it them
+      lastSha = known != null && FeatureSetSha.sha(known).equals(sha) ? sha : null;
+      unwritten.removeIf(u -> features.stream().anyMatch(f -> sameVersionOrNewer(f, u)));
+      unremoved = new ArrayList<>();
+    }
+
+    lastFeatures = features;
   }
 
   /**

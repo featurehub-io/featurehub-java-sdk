@@ -33,6 +33,10 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   private final List<String> apiKeys;
   private final UUID environmentId;
   private final boolean noopMode;
+  // read-only mode: features from a shared store alone (feature-store.yaml read_only)
+  private final boolean readOnly;
+  // the shared stores of a read-only config, which it closes
+  private final List<RawUpdateFeatureListener> sharedStores = new java.util.concurrent.CopyOnWriteArrayList<>();
   // the repository made here, which close() closes. One given to setRepository belongs to whoever made it.
   private final ClientFeatureRepository ownRepository = new ClientFeatureRepository();
   @Nullable
@@ -81,6 +85,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
    */
   public EdgeFeatureHubConfig() {
     this.noopMode = true;
+    this.readOnly = false;
     this.apiKeys = Collections.emptyList();
     this.realtimeUrl = "";
     this.edgeUrl = "";
@@ -121,6 +126,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     }
 
     this.noopMode = false;
+    this.readOnly = false;
     this.apiKeys = Collections.emptyList();
     this.featuresUrl = featuresUrl;
     this.edgeUrl = "";
@@ -143,6 +149,73 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @Override
   public @Nullable String getFeaturesUrl() {
     return featuresUrl;
+  }
+
+  /**
+   * Read-only mode (feature-store.yaml read_only): the features come from a shared store alone, such as a Redis store
+   * created with this config, which reads them at the start and then every refresh interval (5 seconds unless it is
+   * given one) and never writes. There is no connection to FeatureHub, so another process, with a FeatureHub
+   * connection and a store that is not read-only on the same Redis and prefix, must keep the store up to date.
+   *
+   * <p>The API key must be client evaluated: it only names the environment, and is sent nowhere. The Edge URL, the
+   * mode and FEATUREHUB_EDGE_URL and FEATUREHUB_CONNECT_* are ignored. Creating no shared store before the config
+   * starts ({@link #init()}, {@link #newContext()} or {@link #waitForReady}) is a validation error. If the store holds
+   * no features yet, the config is not ready until it does.
+   *
+   * @throws FeatureHubValidationException without an API key, or with a server-evaluated one
+   */
+  public static EdgeFeatureHubConfig readOnly(@Nullable String apiKey) {
+    return new EdgeFeatureHubConfig(apiKey);
+  }
+
+  /**
+   * As {@link #readOnly(String)}, with the API key from FEATUREHUB_CLIENT_API_KEY.
+   *
+   * @throws FeatureHubValidationException if it is not set, or is server evaluated
+   */
+  public static EdgeFeatureHubConfig readOnly() {
+    final String apiKey = FeatureHubEnvironment.get(FeatureHubEnvironment.CLIENT_API_KEY);
+
+    if (apiKey == null) {
+      throw new FeatureHubValidationException(String.format("read-only mode needs a client-evaluated API key: give " +
+        "one in code or set %s", FeatureHubEnvironment.CLIENT_API_KEY));
+    }
+
+    return new EdgeFeatureHubConfig(apiKey);
+  }
+
+  private EdgeFeatureHubConfig(@Nullable String apiKey) {
+    if (apiKey == null || apiKey.trim().isEmpty()) {
+      throw new FeatureHubValidationException("read-only mode needs an API key: it names the environment in the store");
+    }
+
+    if (!FeatureHubConfig.sdkKeyIsClientSideEvaluated(Collections.singletonList(apiKey))) {
+      throw new FeatureHubValidationException("read-only mode needs a client-evaluated API key: a server-evaluated " +
+        "key's features were evaluated for one context and are never stored");
+    }
+
+    this.noopMode = true;
+    this.readOnly = true;
+    this.apiKeys = Collections.singletonList(apiKey);
+    this.realtimeUrl = "";
+    this.edgeUrl = "";
+    this.serverEvaluation = false;
+    this.environmentId = environmentIdOf(apiKey);
+    this.edgeType = EdgeType.REST_PASSIVE;
+    this.interval = Duration.ZERO;
+    this.edgeUrlQuery = null;
+    this.featuresUrl = null;
+    this.usageAdapter = new UsageAdapter(repository);
+  }
+
+  @Override
+  public boolean isReadOnly() {
+    return readOnly;
+  }
+
+  @Override
+  public void sharedStoreAttached(@NotNull RawUpdateFeatureListener store) {
+    sharedStores.add(store);
   }
 
   /**
@@ -174,6 +247,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
 
   public EdgeFeatureHubConfig(@NotNull String edgeUrl, @NotNull List<String> apiKeys) {
     this.noopMode = false;
+    this.readOnly = false;
     this.apiKeys = apiKeys;
 
     if (this.apiKeys.isEmpty()) {
@@ -339,7 +413,8 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     try {
       final Future<ClientContext> futureContext = newContext().build();
       futureContext.get(timeout, unit);
-    } catch (ConfigurationClosedException e) {
+    } catch (ConfigurationClosedException | FeatureHubValidationException e) {
+      // a mistake in the configuration fails, rather than leaving a config that is never ready
       throw e;
     } catch (Exception e) {
       log.warn("Failed to initialize FeatureHub client", e);
@@ -376,6 +451,11 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @NotNull
   protected Supplier<EdgeService> loadEdgeService(@NotNull InternalFeatureRepository repository) {
     if (noopMode) {
+      if (readOnly && sharedStores.isEmpty()) {
+        throw new FeatureHubValidationException("read-only mode needs a shared store, such as a Redis store, " +
+          "created with this config before it starts: nothing else gives it features");
+      }
+
       if (edgeServiceSupplier == null) {
         edgeServiceSupplier = () -> new NoopEdgeService(this);
       }
@@ -641,6 +721,15 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     closed = true;
 
     closeEdge();
+
+    sharedStores.forEach(store -> {
+      try {
+        store.close();
+      } catch (Exception e) {
+        log.warn("[featurehub-sdk] unable to close a shared store", e);
+      }
+    });
+    sharedStores.clear();
 
     if (testApi != null) {
       log.trace("closing test api");

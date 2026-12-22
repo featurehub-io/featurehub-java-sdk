@@ -139,6 +139,19 @@ public interface FeatureHubConfig {
   default boolean isClosed() { return false; }
 
   /**
+   * True in read-only mode (feature-store.yaml read_only): the features come from a shared store alone, which only
+   * reads, and there is no FeatureHub connection.
+   */
+  default boolean isReadOnly() { return false; }
+
+  /**
+   * A shared store (a Redis store, say) in read-only mode calls this once it has attached. A read-only config needs
+   * one, as nothing else gives it features, and closes it when it closes: the store follows none of the repository's
+   * updates, so the repository does not know of it.
+   */
+  default void sharedStoreAttached(@NotNull RawUpdateFeatureListener store) {}
+
+  /**
    * Allows you to specify a readyness listener to trigger every time the repository goes from
    * being in any way not reaay, to ready.
    * @param readinessListener

@@ -7,7 +7,8 @@ public class RedisSessionStoreOptions {
   private final String prefix;
   private final long backoffTimeoutMs;
   private final int retryUpdateCount;
-  private final int refreshTimeoutSeconds;
+  // null when not given: 300 seconds, or 5 in read-only mode
+  private final Integer refreshTimeoutSeconds;
 
   private RedisSessionStoreOptions(Builder builder) {
     this.prefix = builder.prefix;
@@ -30,10 +31,22 @@ public class RedisSessionStoreOptions {
     return retryUpdateCount;
   }
 
-  /** How often (in seconds) to poll Redis for SHA changes and reload features. */
+  /**
+   * How often (in seconds) to poll Redis for SHA changes and reload features: as given, or else
+   * {@value #DEFAULT_REFRESH_TIMEOUT_SECONDS}. In read-only mode, where it is how long a change takes to arrive, the
+   * default is {@value #READ_ONLY_REFRESH_TIMEOUT_SECONDS} instead.
+   */
   public int getRefreshTimeoutSeconds() {
-    return refreshTimeoutSeconds;
+    return refreshTimeoutSeconds == null ? DEFAULT_REFRESH_TIMEOUT_SECONDS : refreshTimeoutSeconds;
   }
+
+  /** Whether {@link Builder#refreshTimeoutSeconds(int)} was given, rather than the default being used. */
+  public boolean isRefreshTimeoutSet() {
+    return refreshTimeoutSeconds != null;
+  }
+
+  public static final int DEFAULT_REFRESH_TIMEOUT_SECONDS = 300;
+  public static final int READ_ONLY_REFRESH_TIMEOUT_SECONDS = 5;
 
   public static Builder builder() {
     return new Builder();
@@ -47,7 +60,7 @@ public class RedisSessionStoreOptions {
     private String prefix = "featurehub";
     private long backoffTimeoutMs = 500;
     private int retryUpdateCount = 10;
-    private int refreshTimeoutSeconds = 300;
+    private Integer refreshTimeoutSeconds;
 
     public Builder prefix(String prefix) {
       this.prefix = prefix;

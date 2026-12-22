@@ -19,6 +19,12 @@ interface RedisStoreAdapter {
   @Nullable String get(@NotNull String key);
 
   /**
+   * Reads both keys together (MGET), so that the values belong together: {@code [data, sha]}, each null if the key
+   * does not exist.
+   */
+  @NotNull String[] readTogether(@NotNull String dataKey, @NotNull String shaKey);
+
+  /**
    * Unconditionally writes {@code value} for {@code key}.
    */
   void set(@NotNull String key, @NotNull String value);

@@ -1059,12 +1059,16 @@ connection.
 
 On construction `RedisSessionStore`:
 
-1. Reads any features already stored in Redis and pushes them into the repository (so the SDK
-   reaches `Ready` immediately even before the Edge connection succeeds).
-2. Registers a `RawUpdateFeatureListener` that writes every subsequent Edge update back to Redis.
+1. Registers a `RawUpdateFeatureListener` that writes FeatureHub's updates to Redis (not those
+   of another store, such as a local YAML file). It does this first, so features FeatureHub sends
+   while Redis is being read are not missed.
    What it writes is merged with what other instances wrote (the newer version of each feature
    wins), and removals reach Redis too: a deleted feature, or one FeatureHub's full set no longer
-   has, is removed.
+   has, is removed. A single feature is never written on its own as the whole set, and a write
+   that fails is tried again.
+2. Reads any features already stored in Redis and pushes them into the repository (so the SDK
+   reaches `Ready` immediately even before the Edge connection succeeds), unless FeatureHub's
+   features arrived first.
 3. Starts a background scheduler that polls a SHA-256 fingerprint key in Redis; when the SHA
    changes (meaning another instance wrote new features) the full feature list is re-loaded,
    keeping all instances in sync.
@@ -1096,13 +1100,44 @@ new RedisSessionStore(unifiedJedis, fhConfig);
 ----
 RedisSessionStoreOptions options = RedisSessionStoreOptions.builder()
     .prefix("myapp")            // default: "featurehub"
-    .refreshTimeoutSeconds(60)  // how often to poll for SHA changes, default: 300
+    .refreshTimeoutSeconds(60)  // how often to poll for SHA changes, default: 300 (5 when read-only)
     .retryUpdateCount(5)        // write-contention retries, default: 10
     .backoffTimeoutMs(200)      // sleep between retries, default: 500
     .build();
 
 new RedisSessionStore(jedisPool, fhConfig, options);
 ----
+
+=== Read-only mode
+
+A process can take its features from Redis alone, with no connection to FeatureHub: a short-lived job, one of many
+workers, a process that isn't allowed to reach FeatureHub, or one whose Redis user may only read. Choose it with
+`EdgeFeatureHubConfig.readOnly(apiKey)`, or `EdgeFeatureHubConfig.readOnly()` to take the key from
+`FEATUREHUB_CLIENT_API_KEY`:
+
+[source,java]
+----
+FeatureHubConfig fhConfig = EdgeFeatureHubConfig.readOnly("default/3f7a1c2e-9b4d-4e8a-a6c1-5d2b7e9f0a13/x7Kq2*9vRb");
+new RedisSessionStore(jedisPool, fhConfig);
+fhConfig.init();
+----
+
+* Something else must keep Redis up to date: at least one process with a FeatureHub connection and an ordinary
+  `RedisSessionStore` for the same environment, on the same Redis with the same prefix.
+* The API key must be client evaluated. It only names the environment, and is sent nowhere.
+* There is no connection to FeatureHub, whatever the Edge URL, mode or `FEATUREHUB_EDGE_URL` and
+  `FEATUREHUB_CONNECT_*` say. A config with an API key and no Edge URL is still an error unless you ask for read-only
+  mode.
+* The store reads Redis at the start, then every `refreshTimeoutSeconds`, which is 5 seconds unless you give it
+  another interval: that is how long a change takes to arrive. It must be more than 0.
+* It never writes, so a Redis user that may only `GET` and `MGET` (and connect) is enough. Features your own code
+  gives the repository are not written either.
+* If Redis has no features yet the config is not ready, and `waitForReady` returns false at its timeout; the store
+  keeps looking, and the config becomes ready once they are there. If Redis fails, or loses the features, the config
+  keeps the features it has.
+* Create the store before the config starts (`init()`, `newContext()` or `waitForReady`): starting without one is a
+  `FeatureHubValidationException`, as is a server evaluated key or no key. Closing the config closes the store.
+* A `LocalYamlFeatureStore` can be used as well, created before or after the Redis store: the Redis features win.
 
 The store uses `jedis 7.1.0` as its client dependency; include it in your project alongside
 `io.featurehub.sdk:redis-store`.
