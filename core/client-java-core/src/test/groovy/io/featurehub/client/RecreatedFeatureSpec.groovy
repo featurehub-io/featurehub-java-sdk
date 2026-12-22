@@ -40,6 +40,22 @@ class RecreatedFeatureSpec extends Specification {
       held() == 'chago'
   }
 
+  def "lock-only-change: a feature whose lock alone differs, at the same version, replaces the one held"() {
+    given:
+      def changes = 0
+      repo.getFeat('ling-orm').addListener({ changes++ } as FeatureListener)
+    when:
+      repo.updateFeature(ling(id1, 7, 'omu&co').l(true), 'featurehub-edge')
+    then:
+      repo.getFeat('ling-orm').locked
+      changes == 1
+    when: "and back again, in a full set"
+      repo.updateFeatures([ling(id1, 7, 'omu&co')], 'featurehub-edge')
+    then:
+      !repo.getFeat('ling-orm').locked
+      changes == 2
+  }
+
   def "a late delete of the old feature's id leaves a feature made again with the same key"() {
     given:
       repo.updateFeatures([ling(id2, 1, 'kwong pastry')], 'featurehub-edge')

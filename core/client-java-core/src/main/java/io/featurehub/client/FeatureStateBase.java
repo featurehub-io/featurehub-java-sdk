@@ -181,6 +181,10 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     // are we a phantom feature? if so we don't know how to do anything with this, so we return
     // next if they have asked for say a BOOLEAN and we are a JSON feature, thats nonsense, return null
     if (fs == null || (passedType != null && fs.getType() != passedType)) {
+      if (fs == null && triggerUsage) {
+        repository.readNotHeld(feature.key);
+      }
+
       return null;
     }
 

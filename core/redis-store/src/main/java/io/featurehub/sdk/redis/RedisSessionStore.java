@@ -622,8 +622,9 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   }
 
   // by id if there is one: a feature made again with the same key has a new id, and is another feature
+  /** a delete is matched by id when both have one, otherwise by key */
   private static boolean same(@NotNull FeatureState f, @NotNull FeatureState deleted) {
-    return deleted.getId() != null ? deleted.getId().equals(f.getId())
+    return deleted.getId() != null && f.getId() != null ? deleted.getId().equals(f.getId())
       : (deleted.getKey() != null && deleted.getKey().equals(f.getKey()));
   }
 

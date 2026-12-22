@@ -90,6 +90,15 @@ public interface InternalFeatureRepository extends FeatureRepository {
   void recordUsageEvent(@NotNull UsageEvent event);
 
   /**
+   * A feature that isn't held has been read (featurehub-protocol.yaml passive_polling.awaiting_features): a passive
+   * client asks for a refresh, as a read of a held feature does through its usage event.
+   */
+  default void readNotHeld(@NotNull String key) {}
+
+  /** What {@link #readNotHeld} calls: one only, replacing any other. Null for none. */
+  default void onReadNotHeld(@Nullable Runnable handler) {}
+
+  /**
    * Repository is empty, there are no features but repository is ready.
    */
   void repositoryEmpty();

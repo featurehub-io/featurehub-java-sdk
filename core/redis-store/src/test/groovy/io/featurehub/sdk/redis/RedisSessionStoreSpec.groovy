@@ -276,6 +276,16 @@ class RedisSessionStoreSpec extends Specification {
       storedVersions() == [orm: 1L]
   }
 
+  def "a deletion with an id removes a stored feature that has no id, by key"() {
+    given:
+      def s = store()
+      inRedis([new FeatureState().key("ling").version(1).type(FeatureValueType.BOOLEAN).value(true).l(false), feature(ormId, "orm", 1)])
+    when:
+      s.deleteFeature(feature(lingId, "ling", 2), "featurehub-edge")
+    then:
+      storedVersions() == [orm: 1L]
+  }
+
   def "a deletion of a feature Redis doesn't have writes nothing"() {
     given:
       def s = store()

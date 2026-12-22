@@ -9,9 +9,8 @@ import java.util.List;
  * match if any value's block contains the supplied address (or block); NOT_EQUALS and EXCLUDES if none
  * does. A supplied element that is not an IPv4 address or block (an IPv6 address included) does not
  * {@link #converts convert} and is dropped. For EQUALS and INCLUDES a value that is not an IPv4 address
- * or block (an IPv6 one included) is skipped, so the others can still match. For NOT_EQUALS and EXCLUDES
- * the values are tried in order, and an invalid one met before a match makes the attribute not match (what
- * they should do is not yet decided). Others never match.
+ * or block (an IPv6 one included) is skipped, so the others can still match, whatever the order. With one
+ * among the values, NOT_EQUALS and EXCLUDES never match (matchers.IP_ADDRESS.invalid). Others never match.
  */
 public class IpAddressArrayMatcher implements StrategyMatcher {
   /** an IPv4 address or block; an IPv6 or invalid one is dropped */
@@ -44,6 +43,7 @@ public class IpAddressArrayMatcher implements StrategyMatcher {
           return anyValidContains(values, suppliedValue);
         case NOT_EQUALS:
         case EXCLUDES:
+          // an invalid value throws, so they never match
           return !anyContains(values, suppliedValue);
         default:
           return false;

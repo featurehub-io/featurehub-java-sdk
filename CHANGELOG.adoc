@@ -57,10 +57,17 @@ Changed behaviour:
   FeatureHub's next full set arrives; it was ignored until its version passed the old one's. A set holding a key twice
   (several API keys) takes the highest version. In read-only mode the store's set replaces what is held, whatever the
   versions.
+- A feature whose lock alone changes, at the same version, replaces the one held (in the snapshot store's copy too);
+  the change was ignored.
+- Passive polling: reading a feature that isn't held asks for a refresh too (at most once an interval), so a failed
+  first request is no longer the last, and a flag made since is seen. A refresh that fails, a custom `EdgeService` whose
+  `poll()` throws included, is logged and never fails the read.
+- Starting a configuration from several threads at once makes one connection, and none is made once it is closed.
 - A delete is matched by the feature's id when it has one, so a late delete of an old feature no longer removes one
   made again with the same key.
+  `RedisSessionStore` matches a delete by key when the stored feature has no id.
 - An IP_ADDRESS strategy with EQUALS or INCLUDES skips an IPv6 or invalid value among its values, rather than not
-  matching at all.
+  matching at all. With one, NOT_EQUALS and EXCLUDES never match, as before.
 - After a streaming event whose features can't be read, no Last-Event-ID is sent until a full set arrives, so a
   reconnection gets every feature again.
 - Polling a server evaluated key: asking again for a context whose request failed makes a new request, also with an

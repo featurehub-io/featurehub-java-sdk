@@ -57,6 +57,9 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @Nullable private UsageAdapter usageAdapter;
 
   private volatile boolean closed = false;
+  // featurehub-protocol.yaml transport.one_connection: the check for an edge service and its creation are one step,
+  // and none is made once closed. Guards edgeService, serverEvalFeatureContext and the change to closed.
+  private final Object edgeLock = new Object();
 
   // the mode, once it has been chosen: in code, or (when the code chooses none) from FEATUREHUB_CONNECT_TYPE and
   // FEATUREHUB_CONNECT_INTERVAL as the first connection is made
@@ -139,11 +142,15 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     usageAdapter.registerPlugin(new UsagePlugin() {
       @Override
       public void send(UsageEvent event) {
-        if (event instanceof UsageEventWithFeature && edgeType == EdgeType.REST_PASSIVE && edgeService != null && !closed) {
-          edgeService.poll();
+        if (event instanceof UsageEventWithFeature) {
+          passiveRefresh();
         }
       }
     });
+
+    // featurehub-protocol.yaml passive_polling: reading a feature that isn't held asks too, through the same interval
+    // check, or a failed first request would be the last (awaiting_features) and a flag made since never seen
+    repository.onReadNotHeld(this::passiveRefresh);
   }
 
   @Override
@@ -300,11 +307,15 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     usageAdapter.registerPlugin(new UsagePlugin() {
       @Override
       public void send(UsageEvent event) {
-        if (event instanceof UsageEventWithFeature && edgeType == EdgeType.REST_PASSIVE && edgeService != null && !closed) {
-          edgeService.poll();
+        if (event instanceof UsageEventWithFeature) {
+          passiveRefresh();
         }
       }
     });
+
+    // featurehub-protocol.yaml passive_polling: reading a feature that isn't held asks too, through the same interval
+    // check, or a failed first request would be the last (awaiting_features) and a flag made since never seen
+    repository.onReadNotHeld(this::passiveRefresh);
 
     this.featuresUrl = null;
 
@@ -414,6 +425,22 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     return newContext().build();
   }
 
+  /**
+   * A read asks a passive client for a refresh. One that fails, a custom EdgeService's included, is logged and the
+   * features held are used: it never fails the read (featurehub-protocol.yaml polling_transport.failed_refresh).
+   */
+  private void passiveRefresh() {
+    final EdgeService edge = edgeService;
+
+    if (edgeType == EdgeType.REST_PASSIVE && edge != null && !closed) {
+      try {
+        edge.poll();
+      } catch (RuntimeException e) {
+        log.warn("[featurehub-sdk] a passive refresh failed, using the features held", e);
+      }
+    }
+  }
+
   @Override
   public void init(long timeout, TimeUnit unit) {
     checkClosed();
@@ -436,20 +463,32 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @Override
   @NotNull
   public ClientContext newContext() {
-    checkClosed();
-    if (this.edgeService == null) {
-      this.edgeService = loadEdgeService(repository).get();
-    }
+    synchronized (edgeLock) {
+      final EdgeService edge = edge();
 
-    if (isServerEvaluation()) {
-      if (serverEvalFeatureContext == null) {
-        serverEvalFeatureContext = new ServerEvalFeatureContext(repository, edgeService);
+      if (isServerEvaluation()) {
+        if (serverEvalFeatureContext == null) {
+          serverEvalFeatureContext = new ServerEvalFeatureContext(repository, edge);
+        }
+
+        return serverEvalFeatureContext;
       }
 
-      return serverEvalFeatureContext;
+      return new ClientEvalFeatureContext(this, repository, edge);
     }
+  }
 
-    return new ClientEvalFeatureContext(this, repository, edgeService);
+  /** The edge service, made if there is none yet. Never once closed. */
+  private @NotNull EdgeService edge() {
+    synchronized (edgeLock) {
+      checkClosed();
+
+      if (edgeService == null) {
+        edgeService = loadEdgeService(repository).get();
+      }
+
+      return edgeService;
+    }
   }
 
   /**
@@ -686,13 +725,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
 
   @Override
   public boolean waitForReady(long timeout, TimeUnit unit) {
-    checkClosed();
-
-    if (edgeService == null) {
-      edgeService = loadEdgeService(repository).get();
-    }
-
-    edgeService.poll();
+    edge().poll();
 
     long deadlineMs = System.currentTimeMillis() + unit.toMillis(timeout);
 
@@ -724,8 +757,10 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
 
   @Override
   public void close() {
-    if (closed) return;
-    closed = true;
+    synchronized (edgeLock) {
+      if (closed) return;
+      closed = true;
+    }
 
     closeEdge();
 
@@ -756,10 +791,16 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
 
   @Override
   public void closeEdge() {
-    if (edgeService != null) {
-      log.trace("closing edge connection");
-      edgeService.close();
+    final EdgeService edge;
+
+    synchronized (edgeLock) {
+      edge = edgeService;
       edgeService = null;
+    }
+
+    if (edge != null) {
+      log.trace("closing edge connection");
+      edge.close();
     }
   }
 

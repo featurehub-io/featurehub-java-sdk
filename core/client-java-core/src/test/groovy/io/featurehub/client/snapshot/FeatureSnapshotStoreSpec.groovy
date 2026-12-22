@@ -150,6 +150,16 @@ class FeatureSnapshotStoreSpec extends Specification {
         new FeatureState().id(it.id ? UUID.fromString(it.id) : null).version(3) }), false, null)
   }
 
+  def "lock-only-change: a same-version update whose lock alone differs is taken"() {
+    given:
+      def store = new FeatureSnapshotStore(config)
+      repo.updateFeatures([colour()], 'featurehub-edge')
+    when:
+      store.updateFeature(colour().l(true), 'featurehub-edge')
+    then:
+      store.featureSnapshot(null, true).snapshot.features[0].l
+  }
+
   def "a same-version update is taken only when its value, v or type differ"() {
     given:
       def store = new FeatureSnapshotStore(config)

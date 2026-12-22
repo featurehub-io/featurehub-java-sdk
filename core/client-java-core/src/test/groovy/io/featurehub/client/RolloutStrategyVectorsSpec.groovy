@@ -220,6 +220,37 @@ class RolloutStrategyVectorsSpec extends Specification {
   }
 
   @Unroll
+  def "mixed_regex_vectors: #values against #supplied is #result, in either order"() {
+    expect:
+      evaluate('STRING', 'REGEX', values, [supplied]) == result
+      evaluate('STRING', 'REGEX', values.reverse(), [supplied]) == result
+    where:
+      values             | supplied || result
+      // rollout-strategies.yaml 2.1.1 matchers.mixed_regex_vectors
+      ['a++', '^orm$']   | 'orm'    || true
+      ['(', '^orm$']     | 'orm'    || true
+      ['[z-a]', '^orm$'] | 'ling'   || false
+  }
+
+  @Unroll
+  def "mixed_ip_vectors: #conditional #values against #supplied is #result, in either order"() {
+    expect:
+      evaluate('IP_ADDRESS', conditional, values, [supplied]) == result
+      evaluate('IP_ADDRESS', conditional, values.reverse(), [supplied]) == result
+    where:
+      conditional  | values                             | supplied   || result
+      // rollout-strategies.yaml 2.1.1 matchers.mixed_ip_vectors
+      'EQUALS'     | ['2001:db8::/32', '10.0.0.0/8']    | '10.1.1.1' || true
+      'INCLUDES'   | ['10.0.0.0/33', '10.0.0.0/8']      | '10.1.1.1' || true
+      'EQUALS'     | ['2001:db8::/32', '10.0.0.0/8']    | '8.8.8.8'  || false
+      'NOT_EQUALS' | ['2001:db8::/32', '10.0.0.0/8']    | '8.8.8.8'  || false
+      'EXCLUDES'   | ['10.0.0.0/33', '10.0.0.0/8']      | '8.8.8.8'  || false
+      // and with the supplied address inside the valid block
+      'NOT_EQUALS' | ['2001:db8::/32', '10.0.0.0/8']    | '10.1.1.1' || false
+      'EXCLUDES'   | ['10.0.0.0/33', '10.0.0.0/8']      | '10.1.1.1' || false
+  }
+
+  @Unroll
   def "regex_vectors: #pattern against #supplied is #result, as in JavaScript"() {
     expect:
       evaluate('STRING', 'REGEX', [pattern], [supplied]) == result

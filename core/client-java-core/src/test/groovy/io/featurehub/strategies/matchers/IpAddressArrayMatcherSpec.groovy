@@ -57,9 +57,11 @@ class IpAddressArrayMatcherSpec extends Specification {
       '10.1.1.1'      | RolloutStrategyAttributeConditional.EQUALS     | ['2001:db8::/32', '10.0.0.0/33']  || false
       '172.20.1.1'    | RolloutStrategyAttributeConditional.EQUALS     | ['2001:db8::/32', '10.0.0.0/8']   || false
       'kwong pastry'  | RolloutStrategyAttributeConditional.EQUALS     | ['2001:db8::/32', '10.0.0.0/8']   || false
-      // not yet decided for NOT_EQUALS and EXCLUDES: an invalid value met first still makes them false
+      // with an invalid value among them, NOT_EQUALS and EXCLUDES never match, whatever the order
       '8.8.8.8'       | RolloutStrategyAttributeConditional.EXCLUDES   | ['2001:db8::/32', '10.0.0.0/8']   || false
       '8.8.8.8'       | RolloutStrategyAttributeConditional.NOT_EQUALS | ['10.0.0.0/33', '10.0.0.0/8']     || false
+      '8.8.8.8'       | RolloutStrategyAttributeConditional.EXCLUDES   | ['10.0.0.0/8', '2001:db8::/32']   || false
+      '8.8.8.8'       | RolloutStrategyAttributeConditional.NOT_EQUALS | ['10.0.0.0/8', '10.0.0.0/33']     || false
       '10.0.1.0/24'   | RolloutStrategyAttributeConditional.INCLUDES   | ['10.0.0.0/16']                   || true
       // IPv6 never matches, and a name is never looked up
       '::1'           | RolloutStrategyAttributeConditional.NOT_EQUALS | ['10.0.0.0/8']                    || false

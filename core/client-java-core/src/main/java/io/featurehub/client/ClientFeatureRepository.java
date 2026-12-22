@@ -83,6 +83,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private static final long CLOSE_WAIT_MS = 2000;
   private final OrderedTasks notifications = new OrderedTasks(this::execute);
   private final List<Callback<UsageEvent>> usageHandlers = new ArrayList<>();
+  @Nullable private volatile Runnable readNotHeldHandler;
   private UsageProvider usageProvider = new UsageProvider.DefaultUsageProvider();
 
   private JavascriptObjectMapper jsonConfigObjectMapper;
@@ -703,6 +704,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
           || (newVersion == existingVersion
               && !FeatureStateUtils.changed(held.getValue(), featureState.getValue())
               && Objects.equals(held.getV(), featureState.getV())
+              && Objects.equals(held.getL(), featureState.getL())
               && Objects.equals(held.getId(), featureState.getId())
               && held.getType() == featureState.getType())) {
         return false;
@@ -761,6 +763,24 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   @Override
   public void recordUsageEvent(@NotNull UsageEvent event) {
     usageHandlers.forEach(handler -> handler.callback.accept(event));
+  }
+
+  @Override
+  public void readNotHeld(@NotNull String key) {
+    final Runnable handler = readNotHeldHandler;
+
+    if (handler != null) {
+      try {
+        handler.run();
+      } catch (RuntimeException e) {
+        log.warn("[featurehub-sdk] failed to ask for features on reading {}", key, e);
+      }
+    }
+  }
+
+  @Override
+  public void onReadNotHeld(@Nullable Runnable handler) {
+    readNotHeldHandler = handler;
   }
 
   @Override
