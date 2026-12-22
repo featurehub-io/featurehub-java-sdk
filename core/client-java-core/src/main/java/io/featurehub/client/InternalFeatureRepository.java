@@ -9,6 +9,7 @@ import io.featurehub.sse.model.SSEResultState;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
+import java.util.function.LongFunction;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -38,6 +39,32 @@ public interface InternalFeatureRepository extends FeatureRepository {
    */
   default void updateFeatures(@NotNull List<FeatureState> features, boolean force) { updateFeatures(features, force, "unknown"); }
   void updateFeatures(@NotNull List<FeatureState> features, boolean force, @NotNull String source);
+
+  /**
+   * A full set from a store that follows this repository's updates (feature-store.yaml
+   * redis_store.refresh_must_not_replace_newer). No other update is applied between the store deciding on its features
+   * and their being applied, so the store can leave them out if FeatureHub has sent something they would undo.
+   *
+   * @param store - the store, as it was given to registerRawUpdateFeatureListener
+   * @param features - given how many updates have been sent to the store that are not from a store, including any it
+   *                 has not been told of yet (-1 if that isn't known); returns the full set, or null to change nothing.
+   *                 It must not wait for another update.
+   * @param source - the store's own source
+   * @return whether there was a set to apply
+   */
+  default boolean updateFeaturesFromStore(@NotNull RawUpdateFeatureListener store,
+                                          @NotNull LongFunction<@Nullable List<FeatureState>> features,
+                                          @NotNull String source) {
+    final List<FeatureState> set = features.apply(-1);
+
+    if (set == null) {
+      return false;
+    }
+
+    updateFeatures(set, source);
+    return true;
+  }
+
   default boolean updateFeature(@NotNull FeatureState feature) { return updateFeature(feature, "unknown"); }
   boolean updateFeature(@NotNull FeatureState feature, @NotNull String source);
   default boolean updateFeature(@NotNull FeatureState feature, boolean force) { return updateFeature(feature, force, "unknown"); }

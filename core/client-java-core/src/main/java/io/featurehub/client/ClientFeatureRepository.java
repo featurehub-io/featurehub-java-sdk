@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -37,6 +38,17 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
    */
   public static final Set<String> STORE_SOURCES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
     "redis-store", "local-yaml-store", "local-session-store", "memcache-store", "snapshot-store")));
+
+  private static class RawListener {
+    final OrderedTasks tasks;
+    // the updates that are not from a store it has been sent, whether or not it has been told of them. Guarded by
+    // applyLock
+    long sent;
+
+    RawListener(OrderedTasks tasks) {
+      this.tasks = tasks;
+    }
+  }
 
   private static class Callback<T> implements RepositoryEventHandler {
     private final List<Callback<T>> handlers;
@@ -67,6 +79,9 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private volatile boolean environmentStale = false;
   // readiness and the connection flags change together, and their broadcasts must keep the order they happened in
   private final Object stateLock = new Object();
+  // updates are applied, and queued for the raw listeners, one at a time: a full set removes the features it lacks,
+  // which must not include one arriving meanwhile. Taken before stateLock
+  private final Object applyLock = new Object();
   private final List<Callback<Readiness>> readinessListeners = new CopyOnWriteArrayList<>();
   private final List<Callback<ConnectionEvent>> connectionEventListeners = new CopyOnWriteArrayList<>();
   private final List<Callback<FeatureRepository>> newStateAvailableHandlers = new ArrayList<>();
@@ -75,7 +90,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private final List<ExtendedFeatureValueInterceptor> extendedFeatureValueInterceptors =
       new ArrayList<>();
   // each has its own queue: it is told of updates in order, and a slow one (say Redis) doesn't hold the others up
-  private final Map<RawUpdateFeatureListener, OrderedTasks> rawUpdateFeatureListeners =
+  private final Map<RawUpdateFeatureListener, RawListener> rawUpdateFeatureListeners =
       Collections.synchronizedMap(new LinkedHashMap<>());
   // readiness changes and connection events. Added to while holding stateLock, so they are told in the order they
   // happened
@@ -155,7 +170,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   @Override
   public @NotNull FeatureRepository registerRawUpdateFeatureListener(
       @NotNull RawUpdateFeatureListener listener) {
-    rawUpdateFeatureListeners.putIfAbsent(listener, new OrderedTasks(this::execute));
+    synchronized (applyLock) {
+      rawUpdateFeatureListeners.putIfAbsent(listener, new RawListener(new OrderedTasks(this::execute)));
+    }
+
     return this;
   }
 
@@ -313,6 +331,44 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       return;
     }
 
+    final Runnable tell;
+
+    synchronized (applyLock) {
+      tell = applyFeaturesLocked(states, force, source);
+    }
+
+    tell.run();
+  }
+
+  @Override
+  public boolean updateFeaturesFromStore(
+      @NotNull RawUpdateFeatureListener store,
+      @NotNull LongFunction<@Nullable List<io.featurehub.sse.model.FeatureState>> features,
+      @NotNull String source) {
+    final Runnable tell;
+
+    synchronized (applyLock) {
+      final RawListener listener = rawUpdateFeatureListeners.get(store);
+      final List<io.featurehub.sse.model.FeatureState> states = features.apply(listener == null ? -1 : listener.sent);
+
+      if (states == null) {
+        return false;
+      }
+
+      tell = applyFeaturesLocked(states, false, source);
+    }
+
+    tell.run();
+    return true;
+  }
+
+  /**
+   * Must hold applyLock.
+   *
+   * @return tells the listeners, to be run once applyLock has been released
+   */
+  private @NotNull Runnable applyFeaturesLocked(
+      @NotNull List<io.featurehub.sse.model.FeatureState> states, boolean force, @NotNull String source) {
     log.trace("received {} features from {}", states.size(), source);
 
     final boolean initial = !hasReceivedInitialState;
@@ -342,7 +398,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     }
 
     // only what was applied: a store must not keep or share an invalid feature
-    tellRawListeners(l -> l.updateFeatures(valid, source));
+    queueForRawListenersLocked(l -> l.updateFeatures(valid, source), source);
 
     synchronized (stateLock) {
       final Readiness changedTo;
@@ -361,20 +417,36 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       queueBroadcastLocked(changedTo, null);
     }
 
-    if (initial) {
-      broadcastInitialStateToUsage(valid);
-    } else if (changed) {
-      broadcastNewFeatureStateAvailable();
-    }
+    final boolean anyChanged = changed;
 
-    notifications.start();
+    return () -> {
+      startRawListeners();
+
+      if (initial) {
+        broadcastInitialStateToUsage(valid);
+      } else if (anyChanged) {
+        broadcastNewFeatureStateAvailable();
+      }
+
+      notifications.start();
+    };
   }
 
-  private void tellRawListeners(@NotNull Consumer<RawUpdateFeatureListener> update) {
-    new LinkedHashMap<>(rawUpdateFeatureListeners).forEach((listener, tasks) -> {
-      tasks.add(() -> update.accept(listener));
-      tasks.start();
+  /** Must hold applyLock, so they are told in the order the updates were applied. startRawListeners() tells them. */
+  private void queueForRawListenersLocked(
+      @NotNull Consumer<RawUpdateFeatureListener> update, @NotNull String source) {
+    rawUpdateFeatureListeners.forEach((listener, raw) -> {
+      if (!STORE_SOURCES.contains(source)) {
+        raw.sent++;
+      }
+
+      raw.tasks.add(() -> update.accept(listener));
     });
+  }
+
+  /** Don't hold applyLock: a listener may be told here. */
+  private void startRawListeners() {
+    new ArrayList<>(rawUpdateFeatureListeners.values()).forEach(raw -> raw.tasks.start());
   }
 
   /**
@@ -546,24 +618,33 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       return;
     }
 
-    // by id when the event has one, so a late delete of an old id leaves a feature made again with the same key;
-    // by key otherwise, or when the feature held under the key has no id to compare
-    FeatureStateBase<?> holder = readValue.getId() == null ? null : featuresById.get(readValue.getId());
+    FeatureStateBase<?> holder;
 
-    if (holder == null && readValue.getKey() != null) {
-      final FeatureStateBase<?> byKey = features.get(readValue.getKey());
+    synchronized (applyLock) {
+      // by id when the event has one, so a late delete of an old id leaves a feature made again with the same key;
+      // by key otherwise, or when the feature held under the key has no id to compare
+      holder = readValue.getId() == null ? null : featuresById.get(readValue.getId());
 
-      if (byKey != null && (readValue.getId() == null || byKey.feature.fs == null || byKey.feature.fs.getId() == null)) {
-        holder = byKey;
+      if (holder == null && readValue.getKey() != null) {
+        final FeatureStateBase<?> byKey = features.get(readValue.getKey());
+
+        if (byKey != null && (readValue.getId() == null || byKey.feature.fs == null || byKey.feature.fs.getId() == null)) {
+          holder = byKey;
+        }
       }
+
+      if (holder != null) {
+        removeFeature(holder, holder.feature.fs);
+      }
+
+      queueForRawListenersLocked(l -> l.deleteFeature(readValue, source), source);
     }
 
     if (holder != null) {
-      removeFeature(holder, holder.feature.fs);
       broadcastNewFeatureStateAvailable();
     }
 
-    tellRawListeners(l -> l.deleteFeature(readValue, source));
+    startRawListeners();
   }
 
   private void removeFeature(@NotNull FeatureStateBase<?> holder, @Nullable io.featurehub.sse.model.FeatureState held) {
@@ -614,8 +695,14 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       return false;
     }
 
-    boolean changed = updateFeatureInternal(featureState, force, false, source);
-    tellRawListeners(l -> l.updateFeature(featureState, source));
+    final boolean changed;
+
+    synchronized (applyLock) {
+      changed = updateFeatureInternal(featureState, force, false, source);
+      queueForRawListenersLocked(l -> l.updateFeature(featureState, source), source);
+    }
+
+    startRawListeners();
 
     if (changed && hasReceivedInitialState) {
       broadcastNewFeatureStateAvailable();

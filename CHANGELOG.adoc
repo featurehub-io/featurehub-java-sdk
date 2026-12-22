@@ -75,6 +75,11 @@ Changed behaviour:
 - `RedisSessionStore` refuses several API keys, and a refresh interval of 0 or less is a
   `FeatureHubValidationException`. If Redis was out of reach when it started, what FeatureHub sent meanwhile is written
   once Redis can be read. `readOnly` refuses an API key with no environment id.
+- A `RedisSessionStore` refresh that overlaps an update from FeatureHub no longer removes a feature that has just
+  arrived, or brings back one just deleted: `ClientFeatureRepository` applies updates one at a time, and the store
+  leaves its features out if FeatureHub has sent something they could undo. A refresh also keeps an update that was not
+  written because Redis was empty, or it couldn't be made into JSON, and a feature deleted while its own write was
+  failing stays deleted.
 - Rollout strategies follow version 2.1.0 of the rules: a date-time offset can be up to 23:59, and REGEX patterns are
   read as JavaScript reads them (for example `\s`, `.`, `\b`, `[^]` and `{,2}`), with patterns JavaScript rejects never
   matching.

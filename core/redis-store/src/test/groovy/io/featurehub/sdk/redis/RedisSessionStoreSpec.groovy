@@ -72,6 +72,12 @@ class RedisSessionStoreSpec extends Specification {
     config.getInternalRepository() >> repo
     config.apiKeys() >> { apiKeys }
     repo.getJsonObjectMapper() >> mapper
+    // as the interface does by default, so the tests see what is loaded
+    repo.updateFeaturesFromStore(*_) >> { store, features, source ->
+      def set = features.apply(-1)
+      if (set != null) repo.updateFeatures(set, source)
+      return set != null
+    }
   }
 
   private RedisSessionStore store(RedisSessionStoreOptions opts = RedisSessionStoreOptions.builder().backoffTimeoutMs(0).build()) {
