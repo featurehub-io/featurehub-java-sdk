@@ -76,21 +76,26 @@ class StreamingConnectionTrackerSpec extends Specification {
       !tracker.connectionLost(old, 0, reconnector)
   }
 
-  def "a lost connection we will retry releases those waiting without marking us as failed"() {
+  def "used_directly: a lost connection we will retry keeps those waiting for the context's features, without marking us as failed"() {
     given:
       config.isServerEvaluation() >> true
+      retryer.fromValue("features") >> SSEResultState.FEATURES
       def future = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", future).connection
+      def connection = tracker.contextChange("userkey=ling", future).connection
     when:
       tracker.connectionLost(connection, 503, reconnector)
     then:
       1 * retryer.edgeResult(EdgeConnectionState.SERVER_ERROR, reconnector)
-      _ * repository.getReadiness() >> Readiness.NotReady
       0 * repository.notify(*_)
-      future.done
+      !future.done
     and: "nothing connects until the retryer reconnects"
       tracker.claim(false) == null
-      tracker.claim(true) != null
+    when: "the reconnect brings the context's features"
+      def reconnected = tracker.claim(true)
+      tracker.attach(reconnected, "ling")
+      tracker.process(reconnected, reconnector, "features", "1", "data")
+    then:
+      future.done
   }
 
   def "streaming-statuses: every 4xx means retrying is pointless, a 5xx, 1xx or 3xx is retried"() {
@@ -431,8 +436,8 @@ class StreamingConnectionTrackerSpec extends Specification {
       !waiting.done
     when: "the connection then goes"
       tracker.connectionLost(connection, 0, reconnector)
-    then: "they are released"
-      waiting.done
+    then: "a reconnect is coming, so they wait for its features (used_directly)"
+      !waiting.done
   }
 
   def "once a connection is abandoned we never connect again"() {
@@ -487,8 +492,8 @@ class StreamingConnectionTrackerSpec extends Specification {
       !waiting.done
     when: "the connection then goes"
       tracker.connectionLost(connection, 0, reconnector)
-    then: "they are released"
-      waiting.done
+    then: "a reconnect is coming, so they wait for its features (used_directly)"
+      !waiting.done
   }
 
   def "if the retryer throws when told a connection is lost, those waiting are still released and we can connect again"() {
@@ -682,7 +687,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       connection.lastEventId == null
   }
 
-  def "an error applying an event has the client drop the connection, after which those waiting are released"() {
+  def "an error applying an event has the client drop the connection, and those waiting wait for the reconnect"() {
     given:
       config.isServerEvaluation() >> true
       retryer.fromValue("features") >> SSEResultState.FEATURES
@@ -696,8 +701,8 @@ class StreamingConnectionTrackerSpec extends Specification {
       !tracker.closed
     when: "the client reports it lost"
       tracker.connectionLost(connection, 0, reconnector)
-    then: "it is retried"
-      waiting.done
+    then: "it is retried, and those waiting wait for the reconnect's features"
+      !waiting.done
       1 * retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector)
   }
 

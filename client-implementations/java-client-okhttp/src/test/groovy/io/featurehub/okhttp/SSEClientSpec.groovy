@@ -181,7 +181,7 @@ class SSEClientSpec extends Specification {
       null                                         | 200    | EdgeConnectionState.CONNECTION_FAILURE // a 200 that isn't text/event-stream
   }
 
-  def "a failure we will retry doesn't mark us as failed, even if we never had features"() {
+  def "a failure we will retry doesn't mark us as failed, even if we never had features, and those waiting wait for the retry"() {
     given:
       config.serverEvaluation >> true
       def future = client.contextChange("header", '0')
@@ -189,9 +189,8 @@ class SSEClientSpec extends Specification {
       esListener.onFailure(mockEventSource, new UnknownHostException("does-not-exist"), null)
     then:
       1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
-      _ * repository.getReadiness() >> Readiness.NotReady
       0 * repository.notify(*_)
-      future.get() == Readiness.NotReady
+      !future.done
   }
 
   def "once the retryer has stopped after we lost the connection, having never had features means we failed"() {
@@ -586,17 +585,17 @@ class SSEClientSpec extends Specification {
       request.header("x-featurehub") == "header2"
   }
 
-  def "if we cannot even make the connection, we try again later without leaving anyone waiting"() {
+  def "if we cannot even make the connection, we try again later, and those waiting wait for the retry's features"() {
     given:
       config.serverEvaluation >> true
       onMakeEventSource = { throw new RuntimeException("bad url") }
+      repository.getReadiness() >> Readiness.NotReady
     when:
       def future = client.contextChange("header", '0')
     then:
-      _ * repository.getReadiness() >> Readiness.NotReady
       0 * repository.notify(*_)
       1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
-      future.get(5, java.util.concurrent.TimeUnit.SECONDS) == Readiness.NotReady
+      !future.done
     when: "the retry connects and features arrive"
       onMakeEventSource = null
       client.reconnect()
@@ -604,16 +603,17 @@ class SSEClientSpec extends Specification {
     then:
       1 * retry.fromValue('features') >> SSEResultState.FEATURES
       connectionsMade == 2
+      future.get(5, java.util.concurrent.TimeUnit.SECONDS) == Readiness.NotReady
   }
 
-  def "when the connection is lost, anyone waiting is released rather than waiting for the reconnect"() {
+  def "used_directly: when the connection is lost and will be retried, anyone waiting waits for the reconnect's features"() {
     given: "a caller waiting for features"
       config.serverEvaluation >> true
       def future = client.contextChange("header", '0')
     when: "the connection is lost before any arrive"
       lose(esListener)
     then:
-      future.done
+      !future.done
     where:
       lose << [
         { EventSourceListener l -> l.onFailure(null, new IOException("dropped"), null) },
@@ -946,7 +946,7 @@ class SSEClientSpec extends Specification {
     then:
       1 * mockEventSource.cancel()
       1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
-      future.done
+      !future.done // the retry's features are waited for
   }
 
   def "a connection asks for its contextSha and sdk_version 2, sends the extra headers, never in place of the SDK's own"() {

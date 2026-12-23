@@ -461,6 +461,7 @@ public class StreamingConnectionTracker<S> {
     final List<CompletableFuture<Readiness>> waiting;
     final boolean isShort = connection.isShort(shortConnectionMs.getAsLong());
     boolean warnShort = false;
+    boolean reconnecting = false;
 
     synchronized (lock) {
       waiting = releaseLocked(connection, true);
@@ -489,6 +490,14 @@ public class StreamingConnectionTracker<S> {
         log.error("[featurehub-sdk] failed to tell the retryer the connection was lost", e);
         retryPending = false;
       }
+
+      // a reconnect is coming, so those waiting for a server evaluated context's features wait for it: a context
+      // change doesn't finish before its features arrive, the source stops for good, we are closed or its limit
+      // passes (providers.context_change.single_context.used_directly)
+      if (retryPending && !retryer.isStopped() && !EdgeStatus.requestsArePointless(status) && !waiting.isEmpty()) {
+        waitingClients.addAll(waiting);
+        reconnecting = true;
+      }
     }
 
     if (warnShort) {
@@ -497,8 +506,10 @@ public class StreamingConnectionTracker<S> {
           "they must be passed through.", SHORT_CONNECTIONS_WARNING, config.baseUrl(), shortConnectionMs.getAsLong());
     }
 
-    // if the retryer has stopped there won't be a reconnect
-    stopped(waiting, retryer.isStopped());
+    if (!reconnecting) {
+      // if the retryer has stopped there won't be a reconnect
+      stopped(waiting, retryer.isStopped());
+    }
 
     return true;
   }
@@ -740,6 +751,16 @@ public class StreamingConnectionTracker<S> {
     }
 
     complete(waiting);
+  }
+
+  /**
+   * A caller has waited as long as it may for its context's features: it is no longer told when they arrive (they are
+   * still used).
+   */
+  public void stopWaiting(@NotNull CompletableFuture<Readiness> change) {
+    synchronized (lock) {
+      waitingClients.remove(change);
+    }
   }
 
   private List<CompletableFuture<Readiness>> takeWaitingClients() {

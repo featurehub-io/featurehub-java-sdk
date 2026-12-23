@@ -9,6 +9,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 /**
  * What every streaming (SSE) client shares: the {@link StreamingConnectionTracker} that decides when to connect, and
@@ -58,6 +59,14 @@ public abstract class StreamingEdgeService<S> implements EdgeService, EdgeReconn
     }
 
     connect(todo.getConnection());
+
+    if (!change.isDone()) {
+      // a server evaluated context waits for its features, but only so long (used_directly)
+      CompletableFuture.delayedExecutor(contextChangeLimitMs(), TimeUnit.MILLISECONDS).execute(() -> {
+        connections.stopWaiting(change);
+        change.complete(repository.getReadiness());
+      });
+    }
 
     return change;
   }
@@ -137,6 +146,20 @@ public abstract class StreamingEdgeService<S> implements EdgeService, EdgeReconn
    */
   protected long workingStreamMs() {
     return StreamingConnectionTracker.SHORT_CONNECTION_MS;
+  }
+
+  /**
+   * The longest a server evaluated context change waits for the new context's features before the caller may carry
+   * on (featurehub-protocol.yaml providers.context_change.single_context.used_directly). Features that arrive later
+   * are still used.
+   */
+  public static final long CONTEXT_CHANGE_LIMIT_MS = io.featurehub.client.ServerEvalFeatureContext.CONTEXT_CHANGE_LIMIT_MS;
+
+  /**
+   * @return how long a context change waits for its features. Overridden only by tests.
+   */
+  protected long contextChangeLimitMs() {
+    return CONTEXT_CHANGE_LIMIT_MS;
   }
 
   /**

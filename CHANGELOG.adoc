@@ -63,6 +63,14 @@ Changed behaviour:
   first request is no longer the last, and a flag made since is seen. A refresh that fails, a custom `EdgeService` whose
   `poll()` throws included, is logged and never fails the read.
 - Starting a configuration from several threads at once makes one connection, and none is made once it is closed.
+- With a server evaluated key, `build()` for a new context waits for that context's features for up to 10 seconds,
+  polling or streaming; features that arrive later are still used. Polling waited as long as the request took (up to
+  the 150 second read timeout), and a streaming connection lost and being retried let it finish before they arrived.
+  A `build()` overtaken by another waits for the newest context's features. Closing the config ends the wait, where
+  `build().get()` used to throw. Until the features arrive, readiness is `Stale` and a feature gives the value it had
+  before the change.
+- A server evaluated key is for one user: one config and one context. The README now says so, and that a server with
+  many users needs a client evaluated key.
 - A delete is matched by the feature's id when it has one, so a late delete of an old feature no longer removes one
   made again with the same key.
   `RedisSessionStore` matches a delete by key when the stored feature has no id.

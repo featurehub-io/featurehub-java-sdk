@@ -507,7 +507,7 @@ class JerseySSEClientSpec extends Specification {
       ]
   }
 
-  def "an Error while connecting doesn't leave anyone waiting"() {
+  def "an Error while connecting stops for good and releases those waiting, or is retried and they wait for the retry"() {
     given:
       def submitted = []
       def retryer = Mock(EdgeRetryService)
@@ -517,14 +517,14 @@ class JerseySSEClientSpec extends Specification {
       submitted[0].run()
       client.poll()
     then:
-      future.done
+      future.done == released
       submitted.size() == expectedConnections
     where:
-      failure                                     | expectedConnections
+      failure                                     | expectedConnections | released
       // a library clash can't be fixed by retrying, so we never connect again
-      new NoClassDefFoundError("wrong jersey")    | 1
-      // anything else we retry once the retryer has backed off
-      new AssertionError("unexpected")            | 1
+      new NoClassDefFoundError("wrong jersey")    | 1                   | true
+      // anything else we retry once the retryer has backed off, and those waiting wait for it (used_directly)
+      new AssertionError("unexpected")            | 1                   | false
   }
 
   def "failures to connect that may go away back off from the connect timeout, as OKHttp does"() {
@@ -962,7 +962,7 @@ class JerseySSEClientSpec extends Specification {
       0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
   }
 
-  def "if we can't connect, anyone waiting is released rather than waiting for the retry"() {
+  def "used_directly: if we can't connect, anyone waiting waits for the retry's features"() {
     given:
       def submitted = []
       def retryer = Mock(EdgeRetryService)
@@ -972,10 +972,10 @@ class JerseySSEClientSpec extends Specification {
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
-      future.done
+      !future.done
   }
 
-  def "if the server closes the connection before sending anything, anyone waiting is released and we back off"() {
+  def "if the server closes the connection before sending anything, we back off, and anyone waiting waits for the retry"() {
     given: "a connection the server closes straight away"
       def submitted = []
       def closed = false
@@ -990,7 +990,7 @@ class JerseySSEClientSpec extends Specification {
     then: "the stream never worked, so reconnecting straight away would loop as fast as it is closed"
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
       0 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.SERVER_WAS_DISCONNECTED, client)
-      future.done
+      !future.done
   }
 
   def "if the server closes the connection after sending something without a bye, it is a failure"() {

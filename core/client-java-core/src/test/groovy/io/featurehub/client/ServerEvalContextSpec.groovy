@@ -59,4 +59,39 @@ class ServerEvalContextSpec extends Specification {
     then:
       1 * edge.contextChange('userkey=kornaphat', _) >> CompletableFuture.completedFuture(scc)
   }
+
+  def "direct-context-change-limit: build() waits for the context's features no longer than its limit, whatever the transport"() {
+    given: "a transport whose features never come"
+      def pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+      repo.getExecutor() >> pool
+      repo.execute(_) >> { Runnable cmd -> pool.execute(cmd) }
+      edge.contextChange(_, _) >> new CompletableFuture<Readiness>()
+      def scc = new ServerEvalFeatureContext(repo, edge) {
+        @Override
+        protected long contextChangeLimitMs() { 300 }
+      }
+    when:
+      def start = System.currentTimeMillis()
+      def built = scc.userKey('sirilak').build().get(3, java.util.concurrent.TimeUnit.SECONDS)
+    then:
+      built == scc
+      System.currentTimeMillis() - start < 2000
+    cleanup:
+      pool.shutdownNow()
+  }
+
+  def "direct-context-change-limit: closing the config ends a build() that is waiting, which finishes as usual"() {
+    given:
+      def pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+      repo.getExecutor() >> pool
+      repo.execute(_) >> { Runnable cmd -> pool.execute(cmd) }
+      edge.contextChange(_, _) >> new CompletableFuture<Readiness>()
+      def scc = new ServerEvalFeatureContext(repo, edge)
+      def building = scc.userKey('sirilak').build()
+      Thread.sleep(100)
+    when: "the config is closed, which stops its repository's threads"
+      pool.shutdownNow()
+    then:
+      building.get(2, java.util.concurrent.TimeUnit.SECONDS) == scc
+  }
 }

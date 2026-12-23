@@ -156,6 +156,10 @@ If you are using *Server Evaluated* keys, you do not want to call `init()`. You 
 `ClientContext` (see below) and call `build()` - which will trigger a connection, passing all the requisite
 data to the FeatureHub server for evaluation.
 
+A server evaluated key is for one user: one `FeatureHubConfig` and one context, never more. A server that handles
+requests for many users must use a client evaluated key, with a context for each. If another user signs in, close
+the config and create a new one rather than changing the context to the new user.
+
 == Examples
 
 Its always good to look at examples on how to do what you want. We have examples for:
@@ -188,7 +192,9 @@ comes to the Java app and it makes decisions there. This is most ideally for any
 will ever be more than one instance of a ClientContext - like a web server for instance.
 
 If you use a server evaluated key, all those attributes get sent to the server and it evaluates the feature values
-and returns them to you.
+and returns them to you. The config then holds the features of that one context, so a server evaluated key is for a
+single user (a mobile app, a desktop app or a batch process): one `FeatureHubConfig`, one context, never more than
+one user. When another user signs in, close the config and create a new one.
 
 If you have confidential information in your features and your client is not confidential, you should use a
 server evaluated key, otherwise you should generally use a client evaluated key.
@@ -289,6 +295,9 @@ The next thing you would normally do is to ensure that the `ClientContext` is re
 systems to get a hold of and use. In Java this is normally done by using a `filter` and providing some
 kind of _request level scope_ - a Request Level injectable object.
 
+This needs a client evaluated key: each request gets its own context, evaluated locally. A server evaluated key
+holds one user's features, so it can't serve many users' requests.
+
 In our examples, we simply put the Authorization header into the UserKey of the context, allowing you to just pass the
 name of the user to keep it simple. You can see each platform's example to see how this is done in
 alternative ways.
@@ -330,6 +339,9 @@ These examples show us how we can wire the FeatureHub functionality into our sys
 **Server side evaluation**
 
 In the server side evaluation (e.g. an Android Mobile app or a Batch application), the context is created once as you evaluate one user per client. This is intended for use as a single client per FeatureHubConfig - so one FeatureHubConfig, one FeatureHubRepository and one ClientContext. All attributes are sent to the server for evaluation.
+
+A server evaluated key must never be used for more than one user. That user's own attributes may change, but if a
+different user signs in, close the `FeatureHubConfig` and create a new one for them.
 
 You should not use Server Sent Events for Mobile as they attempt to keep the radio on and will drain battery. For Mobile we recommend `restPassive()` as the mode chosen for this reason. It will only poll if the poll
 timeout has occurred and a user is evaluating a feature.
@@ -446,9 +458,9 @@ ctx.feature("SUBMIT_BUTTON_COLOR").addListener(featureState -> {
 });
 ----
 
-NOTE: Do *not* add a listener to a `ClientContext`-scoped `FeatureState` in server-evaluated mode when many
-contexts are created per request — each context holds its listener list and this will cause a memory leak.
-In server-evaluated mode, register the listener on the repository-level feature instead:
+NOTE: Do *not* add a listener to a `ClientContext`-scoped `FeatureState` when a context is created for each
+request (with a client evaluated key) — each context holds its listener list and this will cause a memory leak.
+Register the listener on the repository-level feature instead:
 `fhConfig.getRepository().feature("KEY").addListener(...)`.
 
 For repository-wide change notifications, `FeatureRepository` exposes two streams, both returning a
@@ -533,6 +545,15 @@ fhClient.userKey("ideally-unique-id")
 
 If you are using *Server Evaluated API Keys* then you should always run `.build()` which will execute a background
 poll. If you wish to ensure the next line of code has the updated statuses, wait for the future to complete with `.get()`
+
+The future completes once the new context's features have arrived, or after 10 seconds, whichever comes first;
+features that arrive after that are still used. When polling, it also completes when the request fails. When
+streaming, it waits through reconnections. If you change the context again before it completes, it waits for the
+newest context's features. Closing the config completes it at once. Until the features arrive, readiness is `Stale`
+and a feature gives the value it had before the change. If the request fails, it stays that way.
+
+Changing the context changes the attributes of the one user the key is for (see <<How FeatureHub's Java SDK works>>):
+it is not a way to switch from one user to another.
 
 .Server Evaluated API Key - ensuring the repository is updated
 [source,java]
