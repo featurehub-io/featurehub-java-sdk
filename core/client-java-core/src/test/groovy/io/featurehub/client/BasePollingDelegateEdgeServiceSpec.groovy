@@ -345,6 +345,67 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
       mode << ['active', 'passive']
   }
 
+  // transport.one_connection, for polling: a fake transport that, like the real ones, knows the context it was last given
+  private EdgeService fakeEdge(AtomicInteger requests, CountDownLatch release, Readiness answer) {
+    def current = [sha: null]
+    return [
+      isStopped: { -> false },
+      isClientEvaluation: { -> false },
+      needsContextChange: { String header, String sha -> sha != current.sha },
+      contextChanging: { String header, String sha -> },
+      contextChange: { String header, String sha ->
+        current.sha = sha
+        requests.incrementAndGet()
+        release.await(5, TimeUnit.SECONDS)
+        CompletableFuture.completedFuture(answer)
+      },
+      poll: { -> CompletableFuture.completedFuture(answer) },
+    ] as EdgeService
+  }
+
+  def "one_connection: asking for a context whose request has just finished makes no second request"() {
+    given:
+      def requests = new AtomicInteger()
+      def repository = Mock(InternalFeatureRepository)
+      repository.getExecutor() >> executor
+      repository.getReadiness() >> Readiness.Ready
+      def delegate = new BasePollingDelegateEdgeService(fakeEdge(requests, new CountDownLatch(0), Readiness.Ready), repository) {}
+    when:
+      delegate.contextChange('userkey=ling', 'sha-ling').get(5, TimeUnit.SECONDS)
+      def again = delegate.contextChange('userkey=ling', 'sha-ling').get(5, TimeUnit.SECONDS)
+      Thread.sleep(100)
+    then:
+      requests.get() == 1
+      again == Readiness.Ready
+  }
+
+  def "one_connection: 20 callers for one context whose request fails make one request, and all get its failure"() {
+    given:
+      def requests = new AtomicInteger()
+      def release = new CountDownLatch(1)
+      def repository = Mock(InternalFeatureRepository)
+      def pool = Executors.newFixedThreadPool(21)
+      repository.getExecutor() >> pool
+      repository.getReadiness() >> Readiness.Stale // the request failed: the context's features never arrived
+      def delegate = new BasePollingDelegateEdgeService(fakeEdge(requests, release, Readiness.Stale), repository) {}
+      def gate = new CountDownLatch(1)
+      def callers = Executors.newFixedThreadPool(20)
+    when:
+      def asked = (1..20).collect {
+        callers.submit({ gate.await(); delegate.contextChange('userkey=orm', 'sha-orm').get(5, TimeUnit.SECONDS) } as java.util.concurrent.Callable)
+      }
+      gate.countDown()
+      Thread.sleep(200) // every caller has asked while the request is in flight
+      release.countDown()
+      def answers = asked*.get(5, TimeUnit.SECONDS)
+    then:
+      requests.get() == 1
+      answers.every { it == Readiness.Stale }
+    cleanup:
+      callers.shutdownNow()
+      pool.shutdownNow()
+  }
+
   def "a client evaluated context asked for again after a failed request makes no request: it is never sent"() {
     given:
       def edge = Mock(EdgeService)
