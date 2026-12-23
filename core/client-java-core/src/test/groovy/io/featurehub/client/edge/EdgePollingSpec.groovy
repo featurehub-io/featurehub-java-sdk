@@ -62,14 +62,14 @@ class EdgePollingSpec extends Specification {
     when:
       def req = polling().request()
     then:
-      req.url == 'http://edge.omu.co/features?apiKey=ling/kwong&apiKey=orm/kornaphat&contextSha=0&sdk_version=2'
+      req.url == 'http://edge.omu.co/features?apiKey=ling%2Fkwong&apiKey=orm%2Fkornaphat&contextSha=0&sdk_version=2'
   }
 
   def "a query string on the host comes first, without any of the SDK's own parameters"() {
     given:
       hostQuery = 'tenant=isaan&sdk_version=1&contextSha=abc&apiKey=x'
     expect:
-      polling().request().url == 'http://edge.omu.co/features?tenant=isaan&apiKey=ling/kwong&contextSha=0&sdk_version=2'
+      polling().request().url == 'http://edge.omu.co/features?tenant=isaan&apiKey=ling%2Fkwong&contextSha=0&sdk_version=2'
   }
 
   def "extra-headers-precedence: extra headers are sent, but never the SDK's own protocol headers"() {

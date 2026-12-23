@@ -84,7 +84,8 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
 
   @NotNull
   protected WebTarget makeEventSourceTarget(Client client, String sdkUrl) {
-    return client.target(sdkUrl);
+    // a URI, so nothing in it is read as a template
+    return client.target(java.net.URI.create(sdkUrl));
   }
 
   /**

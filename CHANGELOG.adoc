@@ -63,6 +63,21 @@ Changed behaviour:
   first request is no longer the last, and a flag made since is seen. A refresh that fails, a custom `EdgeService` whose
   `poll()` throws included, is logged and never fails the read.
 - Starting a configuration from several threads at once makes one connection, and none is made once it is closed.
+- Every request URL is built as every FeatureHub SDK builds it, so a CDN in front of Edge or your snapshot server
+  keeps one copy (featurehub-protocol.yaml `featurehub_edge.request_url`):
+  * Polling sends each API key encoded as JavaScript's `encodeURIComponent` does (`/` as `%2F`, `*` as it is). It
+    sent `/` unencoded. Streaming and the Test API still send the key in the path, as it is.
+  * The edge URL loses a `#fragment`, every `/` at its end and a `/features` path segment there.
+  * A query on the edge URL is sent as given, less empty parts and any parameter named `apiKey`, `contextSha`,
+    `sdk_version` or `xfeaturehub` (compared decoded and by case, where it was compared ignoring case and undecoded).
+    The Test API now drops those too. Tabs and line breaks in it are removed, and only letters, digits,
+    `- . _ ~ ! $ ( ) * + , ; = : @ / ? &` and a `%` that starts an escape are sent as they are: every other character
+    is encoded, a stray `%` as `%25`, by the SDK itself in every client.
+  * A snapshot request's context is sorted by name (`userkey` is no longer first) and encoded as
+    `encodeURIComponent` does with `'` as `%27` (a space is `%20`); attributes with no values are left out, and the
+    features URL's own query is treated as an edge URL's, also when no context is sent, and loses a `#fragment`.
+  * The Jersey clients made no request at all for a URL whose query had a character `java.net.URI` can't hold, such
+    as `{` or a stray `%`. Those are now encoded first.
 - With a server evaluated key, `build()` for a new context waits for that context's features for up to 10 seconds,
   polling or streaming; features that arrive later are still used. Polling waited as long as the request took (up to
   the 150 second read timeout), and a streaming connection lost and being retried let it finish before they arrived.

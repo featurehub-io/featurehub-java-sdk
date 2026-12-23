@@ -22,15 +22,15 @@ class SnapshotPollingSpec extends Specification {
     new SnapshotPolling(repo, url, sendContext, { headers }, Duration.ofSeconds(30))
   }
 
-  def "the url: its own parameters, then the context's, a list repeated, a context name replacing the url's"() {
+  def "the url: its own parameters, then the context's sorted by name, a list repeated, a context name replacing the url's"() {
     expect:
       SnapshotPolling.url('https://my.app/api/features?app=web', [userkey: ['fred'], country: ['nz'], tags: ['a', 'b']]) ==
-        'https://my.app/api/features?app=web&userkey=fred&country=nz&tags=a&tags=b'
+        'https://my.app/api/features?app=web&country=nz&tags=a&tags=b&userkey=fred'
       SnapshotPolling.url('https://my.app/features?country=au&app=web', [country: ['nz']]) ==
         'https://my.app/features?app=web&country=nz'
       SnapshotPolling.url('https://my.app/features', [:]) == 'https://my.app/features'
       SnapshotPolling.url('https://my.app/features', [shop: ['omu&co'], name: ['กรณ์นภัส']]) ==
-        'https://my.app/features?shop=omu%26co&name=%E0%B8%81%E0%B8%A3%E0%B8%93%E0%B9%8C%E0%B8%99%E0%B8%A0%E0%B8%B1%E0%B8%AA'
+        'https://my.app/features?name=%E0%B8%81%E0%B8%A3%E0%B8%93%E0%B9%8C%E0%B8%99%E0%B8%A0%E0%B8%B1%E0%B8%AA&shop=omu%26co'
   }
 
   def "the context comes from the x-featurehub header, and is only sent with sendContext"() {

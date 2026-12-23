@@ -279,6 +279,12 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
 
     serverEvaluation = !FeatureHubConfig.sdkKeyIsClientSideEvaluated(apiKeys);
 
+    // featurehub_edge.request_url.steps: a fragment is never sent
+    final int fragment = edgeUrl.indexOf('#');
+    if (fragment >= 0) {
+      edgeUrl = edgeUrl.substring(0, fragment);
+    }
+
     // a query string on the host is kept, and sent before the SDK's own parameters
     final int query = edgeUrl.indexOf('?');
     if (query >= 0) {
@@ -289,12 +295,11 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
       this.edgeUrlQuery = null;
     }
 
-    if (edgeUrl.endsWith("/")) {
-      edgeUrl = edgeUrl.substring(0, edgeUrl.length()-1);
-    }
+    // every / at the end, then a /features path segment (not a server named features) and the / before it
+    edgeUrl = withoutTrailingSlashes(edgeUrl);
 
-    if (edgeUrl.endsWith("/features")) {
-      edgeUrl = edgeUrl.substring(0, edgeUrl.length() - "/features".length());
+    if (edgeUrl.endsWith("/features") && !edgeUrl.endsWith("://features")) {
+      edgeUrl = withoutTrailingSlashes(edgeUrl.substring(0, edgeUrl.length() - "/features".length()));
     }
 
     this.edgeUrl = String.format("%s", edgeUrl);
@@ -385,6 +390,16 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @NotNull
   public String baseUrl() {
     return edgeUrl;
+  }
+
+  private static @NotNull String withoutTrailingSlashes(@NotNull String url) {
+    int end = url.length();
+
+    while (end > 0 && url.charAt(end - 1) == '/') {
+      end--;
+    }
+
+    return url.substring(0, end);
   }
 
   @Override

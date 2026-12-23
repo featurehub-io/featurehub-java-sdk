@@ -6,6 +6,8 @@ import io.featurehub.sse.model.FeatureStateUpdate
 import spock.lang.Specification
 
 import java.util.concurrent.CopyOnWriteArrayList
+import spock.lang.Shared
+import spock.lang.Unroll
 import java.util.concurrent.TimeUnit
 
 /**
@@ -18,6 +20,15 @@ class EdgeUrlsSpec extends Specification {
   static final String ORM_ENV = 'a1b2c3d4-0000-4000-8000-00000000000b'
   static final String LING_KEY = "default/${LING_ENV}/ling*kwong"
   static final String ORM_KEY = "default/${ORM_ENV}/orm*kornaphat"
+  // as polling sends them: / as %2F, * as it is (featurehub_edge.query_parameters.api_key_encoding)
+  static final String LING_KEY_QUERY = "default%2F${LING_ENV}%2Fling*kwong"
+  static final String ORM_KEY_QUERY = "default%2F${ORM_ENV}%2Form*kornaphat"
+  // the host's query, sent exactly as given, less the parameters named like the SDK's
+  static final String HOST_QUERY = 'tenant=a%20b&z=1&a=2'
+
+  // featurehub-sdk-docs specs/fixtures/request_urls.json, copied unchanged (conformance request-urls.fixture)
+  @Shared Map fixture = new com.fasterxml.jackson.databind.ObjectMapper()
+    .readValue(EdgeUrlsSpec.getResourceAsStream('/request_urls.json'), Map)
 
   ServerSocket server
   // each request: its request line target, its headers (names in lower case) and its body
@@ -116,47 +127,51 @@ class EdgeUrlsSpec extends Specification {
       def target = firstRequest('GET').target
       def keys = target.substring(target.indexOf('?') + 1).split('&').findAll { it.startsWith('apiKey=') }
     then:
-      keys == ["apiKey=${LING_KEY}", "apiKey=${ORM_KEY}"]*.toString()
+      keys == ["apiKey=${LING_KEY_QUERY}", "apiKey=${ORM_KEY_QUERY}"]*.toString()
       config.readiness == Readiness.Ready
       config.repository.getFeat('ling').flag
       config.repository.getFeat('orm').flag
   }
 
-  def "the API key is sent as it is: its / and * are not encoded"() {
+  def "api_key_encoding: polling sends the key's / as %2F and its * as it is"() {
     given:
       config = new EdgeFeatureHubConfig(host(), LING_KEY)
       config.restPassive(180)
     when:
       config.init(5, TimeUnit.SECONDS)
     then:
-      firstRequest('GET').target.contains("apiKey=default/${LING_ENV}/ling*kwong&")
+      firstRequest('GET').target.contains("apiKey=default%2F${LING_ENV}%2Fling*kwong&")
   }
 
-  def "an edge URL with a query (#edge), polling: the path goes before the query, the host's query comes first, and the SDK's own parameters appear once"() {
+  def "request-urls (#edge), polling with two keys: the host's query first, as given, then the keys and the SDK's own parameters once"() {
     given:
-      config = new EdgeFeatureHubConfig(host() + edge, LING_KEY)
+      config = new EdgeFeatureHubConfig(host() + edge, [LING_KEY, ORM_KEY])
       config.restPassive(180)
     when:
       config.init(5, TimeUnit.SECONDS)
     then:
-      firstRequest('GET').target == "/edge/features?tenant=omuco&apiKey=${LING_KEY}&contextSha=0&sdk_version=2".toString()
+      firstRequest('GET').target ==
+        "/edge/features?${HOST_QUERY}&apiKey=${LING_KEY_QUERY}&apiKey=${ORM_KEY_QUERY}&contextSha=0&sdk_version=2".toString()
+      config.repository.getFeat('ling').flag
+      config.repository.getFeat('orm').flag
     where:
-      edge << ['/edge/?tenant=omuco', '/edge?tenant=omuco', '/edge/?tenant=omuco&sdk_version=1&contextSha=x']
+      edge << ['/edge/?tenant=a%20b&z=1&a=2&sdk_version=1', '/edge?tenant=a%20b&z=1&a=2&sdk_version=1',
+               '/edge/?tenant=a%20b&apiKey=x&z=1&contextSha=x&a=2&xfeaturehub=y']
   }
 
-  def "an edge URL with a query (#edge), streaming: the path goes before the query, the host's query comes first, and the SDK's own parameters appear once"() {
+  def "request-urls (#edge), streaming: the key as it is in the path, then the host's query as given, and the SDK's own parameters once"() {
     given:
       config = new EdgeFeatureHubConfig(host() + edge, LING_KEY)
       config.streaming()
     when:
       config.init()
     then:
-      firstRequest('GET').target == "/edge/features/${LING_KEY}?tenant=omuco&contextSha=0&sdk_version=2".toString()
+      firstRequest('GET').target == "/edge/features/${LING_KEY}?${HOST_QUERY}&contextSha=0&sdk_version=2".toString()
     where:
-      edge << ['/edge/?tenant=omuco', '/edge?tenant=omuco', '/edge/?tenant=omuco&sdk_version=1&contextSha=x']
+      edge << ['/edge/?tenant=a%20b&z=1&a=2&sdk_version=1', '/edge?tenant=a%20b&z=1&a=2&sdk_version=1']
   }
 
-  def "an edge URL with a query (#edge), the feature updater: the query is kept, the feature key is one path segment, and the extra headers are sent"() {
+  def "request-urls (#edge), the feature updater: the host's query as given, less the SDK's parameters, the feature key as one path segment, and the extra headers"() {
     given:
       config = new EdgeFeatureHubConfig(host() + edge, LING_KEY)
       config.header('x-tenant', 'omuco')
@@ -166,11 +181,106 @@ class EdgeUrlsSpec extends Specification {
       def put = firstRequest('PUT')
     then:
       result.code == 200
-      put.target == "/edge/features/${LING_KEY}/ling%20orm%2F%E0%B8%84%E0%B8%AD%E0%B8%87%3F%23?tenant=omuco".toString()
+      put.target == "/edge/features/${LING_KEY}/ling%20orm%2F%E0%B8%84%E0%B8%AD%E0%B8%87%3F%23?${HOST_QUERY}".toString()
       put.headers['x-tenant'] == 'omuco'
     cleanup:
       updater?.close()
     where:
-      edge << ['/edge/?tenant=omuco', '/edge?tenant=omuco']
+      edge << ['/edge/?tenant=a%20b&z=1&a=2&sdk_version=1', '/edge?tenant=a%20b&z=1&a=2&sdk_version=1']
+  }
+
+  def "request-urls.escapes: a host query's escapes are sent byte for byte when #how"() {
+    given:
+      config = new EdgeFeatureHubConfig(host() + '/edge/?t=%7e%7E%41%2d%e0+x%20&flag&t=2', LING_KEY)
+      def updater = null
+    when:
+      if (how == 'polling') {
+        config.restPassive(180)
+        config.init(5, TimeUnit.SECONDS)
+      } else if (how == 'streaming') {
+        config.streaming()
+        config.init()
+      } else {
+        updater = new TestClient(config)
+        updater.updateFeature('ling', new FeatureStateUpdate().lock(false))
+      }
+      def target = firstRequest(how == 'updating' ? 'PUT' : 'GET').target
+    then:
+      target.substring(target.indexOf('?') + 1).startsWith('t=%7e%7E%41%2d%e0+x%20&flag&t=2')
+    cleanup:
+      updater?.close()
+    where:
+      how << ['polling', 'streaming', 'updating']
+  }
+
+  static final String FIXTURE_EDGE = 'https://edge.example.com'
+  static final String FIXTURE_SNAPSHOT = 'https://my.app'
+
+  // the entries whose bytes an HTTP client might rewrite: a host query or a context
+  List<Map> edgeEntries() {
+    fixture.edge.findAll { (it.host.contains('?') || it.context) && it.host.startsWith(FIXTURE_EDGE) }
+  }
+
+  void buildFor(Map entry) {
+    if (entry.context && !io.featurehub.client.FeatureHubConfig.sdkKeyIsClientSideEvaluated(entry.api_keys)) {
+      def ctx = config.newContext()
+      entry.context.each { name, values -> ctx.attrs(name as String, values as List<String>) }
+      try { ctx.build().get(15, TimeUnit.SECONDS) } catch (Exception ignored) {}
+    } else {
+      try { config.init(5, TimeUnit.SECONDS) } catch (Exception ignored) {}
+    }
+  }
+
+  List<String> sent(String method, String expected) {
+    def deadline = System.currentTimeMillis() + 5000
+    while (System.currentTimeMillis() < deadline && !requests.any { it.method == method && it.target == expected }) {
+      Thread.sleep(20)
+    }
+    requests.findAll { it.method == method }*.target
+  }
+
+  @Unroll
+  def "request-urls.fixture, sent as built (#mode): #entry.name"() {
+    given:
+      requests.clear()
+      def expected = entry[mode].substring(FIXTURE_EDGE.length())
+      config = new EdgeFeatureHubConfig(host() + entry.host.substring(FIXTURE_EDGE.length()), entry.api_keys)
+      def updater = null
+    when:
+      if (mode == 'poll') {
+        config.restPassive(180)
+        buildFor(entry)
+      } else if (mode == 'stream') {
+        config.streaming()
+        buildFor(entry)
+      } else {
+        updater = new TestClient(config)
+        updater.setFeatureState(entry.api_keys[0] as String, entry.feature_key as String, new FeatureStateUpdate().lock(false))
+      }
+      def targets = sent(mode == 'update' ? 'PUT' : 'GET', expected)
+    then:
+      targets.contains(expected)
+    cleanup:
+      updater?.close()
+    where:
+      [entry, mode] << [edgeEntries(), ['poll', 'stream', 'update']].combinations().findAll { e, m -> e[m] != null }
+  }
+
+  @Unroll
+  def "request-urls.fixture, snapshot sent as built: #entry.name"() {
+    given:
+      requests.clear()
+      def expected = entry.request.substring(FIXTURE_SNAPSHOT.length())
+      config = EdgeFeatureHubConfig.forFeaturesUrl(host() + entry.url.substring(FIXTURE_SNAPSHOT.length()), true)
+      config.restActive(java.time.Duration.ofSeconds(60))
+    when:
+      def ctx = config.newContext()
+      entry.context.each { name, values -> ctx.attrs(name as String, values as List<String>) }
+      try { ctx.build().get(15, TimeUnit.SECONDS) } catch (Exception ignored) {}
+      def targets = sent('GET', expected)
+    then:
+      targets.contains(expected)
+    where:
+      entry << fixture.snapshot
   }
 }

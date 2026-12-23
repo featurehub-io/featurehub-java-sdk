@@ -2,6 +2,7 @@ package io.featurehub.client.snapshot;
 
 import io.featurehub.client.FeatureStateUtils;
 import io.featurehub.client.InternalFeatureRepository;
+import io.featurehub.client.edge.EdgeRequest;
 import io.featurehub.sse.model.SSEResultState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -265,37 +267,47 @@ public class SnapshotPolling {
   }
 
   /**
-   * client.request.url_construction: the URL's own query parameters, then each context attribute (a list as a
-   * repeated parameter). A context attribute replaces a URL parameter of the same name. No attributes: the URL as
-   * it is.
+   * client.request.url_construction: the URL's own query parameters, byte for byte, less empty parts and any named like
+   * one of the context's attributes; then the attributes that have a value, sorted by their encoded names, each value
+   * a parameter (a list repeats the name), encoded as encodeURIComponent does with ' as %27. A fragment is never sent. No attributes
+   * with a value: the URL as it is, less a fragment and with its query's characters treated as a host's.
    */
   static @NotNull String url(@NotNull String url, @NotNull Map<String, List<String>> attributes) {
-    if (attributes.isEmpty()) {
-      return url;
-    }
+    final TreeMap<String, List<String>> context = new TreeMap<>();
 
-    final int q = url.indexOf('?');
-    final String base = q < 0 ? url : url.substring(0, q);
+    attributes.forEach((name, values) -> {
+      final List<String> present = values == null ? Collections.emptyList() :
+        values.stream().filter(Objects::nonNull).collect(Collectors.toList());
+
+      if (!present.isEmpty()) {
+        // ordinal order of the encoded names: the encoded form is ASCII, so String's order is byte order
+        context.put(EdgeRequest.queryEncode(name), present);
+      }
+    });
+
+    final int fragment = url.indexOf('#');
+    final String withoutFragment = fragment < 0 ? url : url.substring(0, fragment);
+    final int q = withoutFragment.indexOf('?');
+
+    if (context.isEmpty()) {
+      // as it is, empty parts included, less a fragment and with its query's characters treated as a host's
+      return q < 0 ? withoutFragment :
+        withoutFragment.substring(0, q + 1) + EdgeRequest.hostQueryCharacters(withoutFragment.substring(q + 1));
+    }
+    final String base = q < 0 ? withoutFragment : withoutFragment.substring(0, q);
     final List<String> params = new ArrayList<>();
 
     if (q >= 0) {
-      final Set<String> replaced = new LinkedHashSet<>(attributes.keySet());
-
-      for (String part : url.substring(q + 1).split("&")) {
-        if (part.isEmpty()) continue;
-
-        final int eq = part.indexOf('=');
-        final String name = decode(eq < 0 ? part : part.substring(0, eq));
-
-        if (!replaced.contains(name)) {
+      for (String part : EdgeRequest.hostQueryCharacters(withoutFragment.substring(q + 1)).split("&")) {
+        if (!part.isEmpty() && !attributes.containsKey(EdgeRequest.parameterName(part))) {
           params.add(part);
         }
       }
     }
 
-    attributes.forEach((name, values) -> {
+    context.forEach((name, values) -> {
       for (String value : values) {
-        params.add(encode(name) + "=" + encode(value));
+        params.add(name + "=" + EdgeRequest.queryEncode(value));
       }
     });
 
@@ -308,24 +320,5 @@ public class SnapshotPolling {
     } catch (UnsupportedEncodingException e) {
       throw new IllegalStateException(e);
     }
-  }
-
-  // RFC 3986 unreserved characters as they are, everything else %XX (uppercase)
-  static String encode(String value) {
-    final StringBuilder sb = new StringBuilder();
-
-    for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
-      final int c = b & 0xff;
-
-      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-          || c == '-' || c == '.' || c == '_' || c == '~') {
-        sb.append((char) c);
-      } else {
-        sb.append('%').append(Character.toUpperCase(Character.forDigit(c >> 4, 16)))
-          .append(Character.toUpperCase(Character.forDigit(c & 0xf, 16)));
-      }
-    }
-
-    return sb.toString();
   }
 }
