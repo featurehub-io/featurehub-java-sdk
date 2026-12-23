@@ -179,4 +179,38 @@ class StrategySpec extends Specification {
         ccThird.feature("feat1").rawJson == "not-mobile"
         ccEmpty.feature("feat1").rawJson == "feature"
   }
+
+  def "attributes_match: a #type rule on #field given #supplied #outcome"() {
+    given: "a feature that is on when the date is after 2000, off otherwise"
+      repo.updateFeatures([new FeatureState()
+        .key("kwong_pastry")
+        .id(UUID.randomUUID())
+        .value(false)
+        .version(1)
+        .type(FeatureValueType.BOOLEAN)
+        .environmentId(UUID.randomUUID())
+        .strategies([new FeatureRolloutStrategy().value(true).attributes(
+          [new FeatureRolloutStrategyAttribute().type(type)
+             .conditional(RolloutStrategyAttributeConditional.GREATER)
+             .fieldName(field)
+             .values([type == RolloutStrategyFieldType.DATE ? '2000-01-01' : '2000-01-01T00:00:00Z'])
+          ])])])
+    when:
+      def ctx = new TestContext(repo, edge)
+      if (supplied != null) {
+        ctx.attrs(field, supplied)
+      }
+    then:
+      ctx.feature("kwong_pastry").flag == matches
+    where:
+      type                            | field      | supplied || matches
+      RolloutStrategyFieldType.DATE     | 'opened'   | []       || false // an empty list is not absence
+      RolloutStrategyFieldType.DATETIME | 'opened'   | []       || false
+      RolloutStrategyFieldType.DATE     | 'opened'   | null     || true  // absent: today
+      RolloutStrategyFieldType.DATETIME | 'opened'   | null     || true  // absent: now
+      RolloutStrategyFieldType.DATE     | 'now'      | []       || true  // only "now" given an empty list is today
+      RolloutStrategyFieldType.DATETIME | 'NOW'      | []       || true
+      RolloutStrategyFieldType.DATE     | 'opened'   | ['ling'] || false // dropped, not absent
+      outcome = matches ? 'matches' : 'does not match'
+  }
 }
