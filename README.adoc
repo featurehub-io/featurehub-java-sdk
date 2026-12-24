@@ -1323,6 +1323,26 @@ There is an example in `examples/migration-check` which does a REST connection i
 the features, it will update the repository, allowing the features to be evaluated correctly, but stop the
 REST connection and swap to SSE.
 
+If your edge service is given a server evaluated context (`contextChange(header, contextSha)` with a header), its
+features can arrive after that context has changed again, and would then be taken for the new context's. So take a
+`FeatureReceiver` for each request or connection, for the header it was made with, and give it what that request
+brings instead of giving it to the repository directly:
+
+[source,java]
+----
+@Override
+public Future<Readiness> contextChange(String header, String contextSha) {
+  FeatureReceiver receiver = repository.receiverFor(header);
+  // ... make the request with this header and contextSha, then when it answers:
+  receiver.updateFeatures(features, "my-edge");   // ignored, returning false, if the context has changed since
+  ...
+}
+----
+
+A receiver ignores features, single updates, deletes, failures and a stale environment once the context has changed.
+Checking that and applying them is one step, whatever thread calls it. Notifying the repository directly still works,
+and is fine for an edge service that is never given a context.
+
 === Customising the repository
 
 By default `EdgeFeatureHubConfig` creates a `ClientFeatureRepository` with a single background thread.

@@ -93,6 +93,35 @@ public interface InternalFeatureRepository extends FeatureRepository {
   void contextChanging();
 
   /**
+   * The context the SDK now asks for (its x-featurehub header, null for none), recorded before any transport is told of
+   * it. From then on {@link #applyForContext} applies only what belongs to it (featurehub-protocol.yaml
+   * transport.context_of_features).
+   */
+  default void currentContext(@Nullable String contextHeader) {
+  }
+
+  /**
+   * Runs apply, which notifies this repository, only if contextHeader is the context recorded by
+   * {@link #currentContext}. The check and applying are one step: the context can't change in between. Listeners are
+   * told once it is done.
+   *
+   * @return false if the context has moved on, so nothing was applied
+   */
+  default boolean applyForContext(@Nullable String contextHeader, @NotNull Runnable apply) {
+    apply.run();
+    return true;
+  }
+
+  /**
+   * What a transport that is sent the context (an {@link EdgeService} given contextChange) notifies through, for the
+   * context its request or connection is for: anything it brings once the context has changed is ignored
+   * (featurehub-protocol.yaml transport.context_of_features).
+   */
+  default @NotNull FeatureReceiver receiverFor(@Nullable String contextHeader) {
+    return new FeatureReceiver(this, contextHeader);
+  }
+
+  /**
    * @deprecated use {@link #contextChanging()}, readiness now goes to Stale rather than NotReady
    */
   @Deprecated

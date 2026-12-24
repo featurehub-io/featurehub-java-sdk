@@ -644,7 +644,23 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @Override
   public FeatureHubConfig setRepository(@NotNull FeatureRepository repository) {
     if (closed) return this;
+    final InternalFeatureRepository previous = this.repository;
     this.repository = (InternalFeatureRepository) repository;
+
+    if (previous != this.repository) {
+      // the usage plugins (the passive refresh on reading a held feature among them) and the refresh on reading a
+      // feature that isn't held follow the features to the repository that now holds them
+      if (usageAdapter != null) {
+        usageAdapter = usageAdapter.moveTo(this.repository);
+      }
+
+      if (previous != null) {
+        previous.onReadNotHeld(null);
+      }
+
+      this.repository.onReadNotHeld(this::passiveRefresh);
+    }
+
     return this;
   }
 

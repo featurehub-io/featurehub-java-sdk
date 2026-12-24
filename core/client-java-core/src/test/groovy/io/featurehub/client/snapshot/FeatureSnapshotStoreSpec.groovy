@@ -160,6 +160,31 @@ class FeatureSnapshotStoreSpec extends Specification {
       store.featureSnapshot(null, true).snapshot.features[0].l
   }
 
+  def "copy.on_update 2.4.1: a same-version update whose strategies alone differ is taken"() {
+    given:
+      def store = new FeatureSnapshotStore(config)
+      repo.updateFeatures([colour()], 'featurehub-edge')
+      def other = colour()
+      other.strategies[0].attributes[0].values(['th'])
+    when:
+      repo.updateFeature(other, 'featurehub-edge')
+      store.updateFeature(other, 'featurehub-edge')
+    then:
+      store.featureSnapshot(null, true).snapshot.features[0].strategies[0].attributes[0].values == ['th']
+  }
+
+  def "copy.on_update 2.4.1: a feature renamed at the same version replaces itself, by id"() {
+    given:
+      def store = new FeatureSnapshotStore(config)
+      repo.updateFeatures([colour()], 'featurehub-edge')
+      def renamed = colour().key('kwong-pastry-colour')
+    when:
+      repo.updateFeature(renamed, 'featurehub-edge')
+      store.updateFeature(renamed, 'featurehub-edge')
+    then:
+      store.featureSnapshot(null, true).snapshot.features*.key == ['kwong-pastry-colour']
+  }
+
   def "a same-version update is taken only when its value, v or type differ"() {
     given:
       def store = new FeatureSnapshotStore(config)

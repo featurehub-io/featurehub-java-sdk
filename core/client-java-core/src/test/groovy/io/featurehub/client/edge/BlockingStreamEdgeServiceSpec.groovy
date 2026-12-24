@@ -22,6 +22,7 @@ class BlockingStreamEdgeServiceSpec extends Specification {
 
   def setup() {
     repository = Mock(InternalFeatureRepository)
+    repository.applyForContext(*_) >> { a -> a[1].run(); true }
     config = Mock(FeatureHubConfig)
     config.isServerEvaluation() >> true
     retryer = Mock(EdgeRetryService)

@@ -82,6 +82,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   // updates are applied, and queued for the raw listeners, one at a time: a full set removes the features it lacks,
   // which must not include one arriving meanwhile. Taken before stateLock
   private final Object applyLock = new Object();
+  // the context features now belong to (transport.context_of_features). Guarded by applyLock
+  @Nullable private String contextHeader;
+  // while applyForContext holds applyLock: what is told to listeners once it is released
+  private final ThreadLocal<List<Runnable>> deferred = new ThreadLocal<>();
   private final List<Callback<Readiness>> readinessListeners = new CopyOnWriteArrayList<>();
   private final List<Callback<ConnectionEvent>> connectionEventListeners = new CopyOnWriteArrayList<>();
   private final List<Callback<FeatureRepository>> newStateAvailableHandlers = new ArrayList<>();
@@ -235,7 +239,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     log.warn("[featurehub-sdk] the connection to FeatureHub ({}) has failed for good, {}", source,
       hasReceivedInitialState ? "the last features received will keep being used" : "no features were received");
 
-    notifications.start();
+    afterApply(notifications::start);
   }
 
   @Override
@@ -254,7 +258,66 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     log.warn("[featurehub-sdk] FeatureHub says this environment is stale: its features will not be updated again, " +
       "the last features received will keep being used");
 
-    notifications.start();
+    afterApply(notifications::start);
+  }
+
+  @Override
+  public void currentContext(@Nullable String contextHeader) {
+    synchronized (applyLock) {
+      this.contextHeader = contextHeader;
+    }
+  }
+
+  // for tests: the context recorded
+  @Nullable String currentContextHeader() {
+    synchronized (applyLock) {
+      return contextHeader;
+    }
+  }
+
+  @Override
+  public boolean applyForContext(@Nullable String contextHeader, @NotNull Runnable apply) {
+    final List<Runnable> outer = deferred.get();
+    final List<Runnable> tells = outer != null ? outer : new ArrayList<>();
+    boolean current = false;
+
+    try {
+      synchronized (applyLock) {
+        current = Objects.equals(contextHeader, this.contextHeader);
+
+        if (current) {
+          deferred.set(tells);
+
+          try {
+            apply.run();
+          } finally {
+            if (outer == null) {
+              deferred.remove();
+            }
+          }
+        } else {
+          log.trace("[featurehub-sdk] ignoring what a request for an earlier context brought");
+        }
+      }
+    } finally {
+      // listeners are told once applyLock is released: an executor may run them here
+      if (outer == null) {
+        tells.forEach(Runnable::run);
+      }
+    }
+
+    return current;
+  }
+
+  /** Runs tell now, or once applyForContext has released applyLock if it is applying. */
+  private void afterApply(@NotNull Runnable tell) {
+    final List<Runnable> tells = deferred.get();
+
+    if (tells != null) {
+      tells.add(tell);
+    } else {
+      tell.run();
+    }
   }
 
   @Override
@@ -337,7 +400,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       tell = applyFeaturesLocked(states, force, source);
     }
 
-    tell.run();
+    afterApply(tell);
   }
 
   @Override
@@ -358,7 +421,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       tell = applyFeaturesLocked(states, false, source);
     }
 
-    tell.run();
+    afterApply(tell);
     return true;
   }
 
@@ -640,18 +703,23 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       queueForRawListenersLocked(l -> l.deleteFeature(readValue, source), source);
     }
 
-    if (holder != null) {
-      broadcastNewFeatureStateAvailable();
-    }
+    final boolean removed = holder != null;
 
-    startRawListeners();
+    afterApply(() -> {
+      if (removed) {
+        broadcastNewFeatureStateAvailable();
+      }
+
+      startRawListeners();
+    });
   }
 
   private void removeFeature(@NotNull FeatureStateBase<?> holder, @Nullable io.featurehub.sse.model.FeatureState held) {
     features.remove(holder.feature.key, holder);
 
+    // only if the id is still this key's: a renamed feature's id belongs to its new key
     if (held != null && held.getId() != null) {
-      featuresById.remove(held.getId());
+      featuresById.remove(held.getId(), holder);
     }
 
     holder.setFeatureState(null);
@@ -702,11 +770,13 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       queueForRawListenersLocked(l -> l.updateFeature(featureState, source), source);
     }
 
-    startRawListeners();
+    afterApply(() -> {
+      startRawListeners();
 
-    if (changed && hasReceivedInitialState) {
-      broadcastNewFeatureStateAvailable();
-    }
+      if (changed && hasReceivedInitialState) {
+        broadcastNewFeatureStateAvailable();
+      }
+    });
 
     return changed;
   }
@@ -769,6 +839,23 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       boolean force,
       boolean fullSetFromSource,
       @NotNull String source) {
+    // featurehub-protocol.yaml repository.renamed_feature: a feature is its id, and its key can change. FeatureHub
+    // renames without a new version, so only a lower version (a late update from before the rename) is rejected: a
+    // different key counts as a difference. A full set from the source is applied whatever the keys were.
+    FeatureStateBase<?> renamedFrom = null;
+
+    if (featureState.getId() != null) {
+      final FeatureStateBase<?> byId = featuresById.get(featureState.getId());
+
+      if (byId != null && byId.feature.fs != null && !featureState.getKey().equals(byId.feature.key)) {
+        if (!force && !fullSetFromSource && versionOf(byId.feature.fs) > versionOf(featureState)) {
+          return false;
+        }
+
+        renamedFrom = byId;
+      }
+    }
+
     FeatureStateBase<?> holder = features.get(featureState.getKey());
     if (holder == null) {
       holder = new FeatureStateBase<>(this, featureState.getKey());
@@ -776,7 +863,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       features.put(featureState.getKey(), holder);
     } else if (holder.feature.fs != null && !force) {
       // featurehub-protocol.yaml repository.update_rule: reject it if the held one has a higher version, or the same
-      // version and the same value, v, id and type. A server evaluated feature changes its value (and v) without a
+      // version and the same value, v, lock, id, type and strategies. A server evaluated feature changes its value (and v) without a
       // version change when the context changes, and a stored or local feature may differ in id or type.
       final io.featurehub.sse.model.FeatureState held = holder.feature.fs;
       long existingVersion = held.getVersion() == null ? -1 : held.getVersion();
@@ -793,13 +880,19 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
               && Objects.equals(held.getV(), featureState.getV())
               && Objects.equals(held.getL(), featureState.getL())
               && Objects.equals(held.getId(), featureState.getId())
-              && held.getType() == featureState.getType())) {
+              && held.getType() == featureState.getType()
+              && FeatureStateUtils.sameStrategies(held.getStrategies(), featureState.getStrategies()))) {
         return false;
       }
 
       if (held.getId() != null && !held.getId().equals(featureState.getId())) {
-        featuresById.remove(held.getId());
+        featuresById.remove(held.getId(), holder);
       }
+    }
+
+    if (renamedFrom != null) {
+      // the old key holds nothing now, as if its feature had been deleted, and its listeners are told
+      removeFeature(renamedFrom, renamedFrom.feature.fs);
     }
 
     holder.setFeatureState(featureState);
@@ -812,6 +905,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     }
 
     return true;
+  }
+
+  private static long versionOf(@NotNull io.featurehub.sse.model.FeatureState fs) {
+    return fs.getVersion() == null ? -1 : fs.getVersion();
   }
 
   @NotNull

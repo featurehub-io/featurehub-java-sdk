@@ -13,7 +13,9 @@ name: e2e-tests
 # branch protection rule or ruleset (only checks named there are enforced). A newer push cancels a run still waiting.
 #
 # Setup (once): Settings -> Environments -> New environment `e2e`, tick "Required reviewers" and add who may approve;
-# and add the `GHCR_TOKEN` secret (read access to the FeatureHub packages) to the repository or the environment.
+# and make the `GHCR_TOKEN` secret (read access to the FeatureHub packages) an organisation or repository Actions secret.
+# Not an environment secret: only the approve job uses the `e2e` environment, so the jobs that log in to GHCR can't read
+# one stored there.
 on:
   pull_request:
     types: [opened, synchronize, reopened]

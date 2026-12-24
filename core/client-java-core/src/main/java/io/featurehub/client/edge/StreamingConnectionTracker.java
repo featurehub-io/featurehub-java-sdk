@@ -301,30 +301,50 @@ public class StreamingConnectionTracker<S> {
       } else if (state == SSEResultState.FAILURE) {
         // stops the retryer for good, so only if we are still current. Otherwise a context change racing this event
         // would have the old context's failure stop the new context's connection.
-        if (!tellRetryer(connection, EdgeConnectionState.API_KEY_NOT_FOUND, reconnector)) {
+        // The repository's context is checked first: it changes before we are told, and a rejection of the old one
+        // must not stop the new one's connection (providers.context_change.requests.superseded).
+        final boolean[] told = {false};
+
+        repository.applyForContext(connection.getHeader(), () -> {
+          if (tellRetryer(connection, EdgeConnectionState.API_KEY_NOT_FOUND, reconnector)) {
+            told[0] = true;
+            // a failure need not carry any data, it still has to be recorded
+            retryer.convertSSEState(state, data, repository, config.getEnvironmentId());
+          }
+        });
+
+        if (!told[0]) {
           return true;
         }
-
-        // a failure need not carry any data, it still has to be recorded
-        retryer.convertSSEState(state, data, repository, config.getEnvironmentId());
       } else if (state == SSEResultState.CONFIG) {
         if (isEdgeStale(data)) {
-          // stops the retryer, so like a failure only if we are still current
-          synchronized (lock) {
-            if (current != connection) {
-              return true;
+          // stops the retryer, so like a failure only if we are still current, and for the repository's context
+          final boolean[] stale = {false};
+
+          repository.applyForContext(connection.getHeader(), () -> {
+            synchronized (lock) {
+              if (current != connection) {
+                return;
+              }
+
+              environmentStale = true;
+              retryer.edgeConfigInfo(data);
             }
 
-            environmentStale = true;
-            retryer.edgeConfigInfo(data);
-          }
+            stale[0] = true;
+            // nothing more is requested and it is not a failure
+            repository.markEnvironmentStale();
+          });
 
-          // nothing more is requested and it is not a failure: the client drops the connection
-          repository.markEnvironmentStale();
-          return false;
+          // the client drops the connection
+          return !stale[0];
         }
-      } else {
-        retryer.convertSSEState(state, data, repository, config.getEnvironmentId());
+      } else if (!repository.applyForContext(connection.getHeader(),
+          () -> retryer.convertSSEState(state, data, repository, config.getEnvironmentId()))) {
+        // the context changed after we checked the connection was current: this is the old context's
+        // (transport.context_of_features)
+        log.trace("[featurehub-sdk] ignoring event {} for a context that has since changed", type);
+        return true;
       }
 
       if (state == SSEResultState.BYE) {
@@ -458,6 +478,13 @@ public class StreamingConnectionTracker<S> {
    * @return false if the connection had already been replaced or closed, so nothing was done
    */
   public boolean connectionLost(@NotNull Connection<S> connection, int status, @NotNull EdgeReconnector reconnector) {
+    if (EdgeStatus.requestsArePointless(status) && !repository.applyForContext(connection.getHeader(), () -> { })) {
+      // a rejection of a context the repository has already moved on from: we are about to be told of the change,
+      // which replaces this connection. It must not stop the new context's (providers.context_change.requests)
+      log.trace("[featurehub-sdk] ignoring a rejection ({}) of a context that has since changed", status);
+      return false;
+    }
+
     final List<CompletableFuture<Readiness>> waiting;
     final boolean isShort = connection.isShort(shortConnectionMs.getAsLong());
     boolean warnShort = false;
@@ -649,6 +676,12 @@ public class StreamingConnectionTracker<S> {
     boolean contextChanged = false;
     final Connection<S> connection;
     final boolean waiting;
+
+    if (serverEvaluated) {
+      // before the old connection is replaced, so nothing it brings from now on is applied (transport.context_of_features).
+      // Not holding our lock: applying an event takes the repository's, then ours.
+      repository.currentContext(newHeader);
+    }
 
     // done in one step, so a reconnect can't claim the connection between us dropping the old context's connection
     // and deciding whether to wait for the new one (and so tell the caller we are ready before any of its features

@@ -18,6 +18,7 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
   def setup() {
     inner = Mock(EdgeService)
     repo = Mock(InternalFeatureRepository)
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     executor = Executors.newSingleThreadExecutor()
     repo.getExecutor() >> executor
     repo.getReadiness() >> Readiness.Ready
@@ -322,6 +323,7 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     given:
       def edge = Mock(EdgeService)
       def repository = Mock(InternalFeatureRepository)
+      repository.applyForContext(*_) >> { a -> a[1].run(); true }
       def requests = new AtomicInteger()
       repository.getExecutor() >> executor
       repository.getReadiness() >> Readiness.Stale // the request failed: the context's features never arrived
@@ -367,6 +369,7 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     given:
       def requests = new AtomicInteger()
       def repository = Mock(InternalFeatureRepository)
+      repository.applyForContext(*_) >> { a -> a[1].run(); true }
       repository.getExecutor() >> executor
       repository.getReadiness() >> Readiness.Ready
       def delegate = new BasePollingDelegateEdgeService(fakeEdge(requests, new CountDownLatch(0), Readiness.Ready), repository) {}
@@ -384,6 +387,7 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
       def requests = new AtomicInteger()
       def release = new CountDownLatch(1)
       def repository = Mock(InternalFeatureRepository)
+      repository.applyForContext(*_) >> { a -> a[1].run(); true }
       def pool = Executors.newFixedThreadPool(21)
       repository.getExecutor() >> pool
       repository.getReadiness() >> Readiness.Stale // the request failed: the context's features never arrived
@@ -410,6 +414,7 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     given:
       def edge = Mock(EdgeService)
       def repository = Mock(InternalFeatureRepository)
+      repository.applyForContext(*_) >> { a -> a[1].run(); true }
       repository.getExecutor() >> executor
       repository.getReadiness() >> Readiness.NotReady
       edge.isStopped() >> false

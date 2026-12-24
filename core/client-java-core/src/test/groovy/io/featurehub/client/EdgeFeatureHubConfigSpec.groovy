@@ -118,16 +118,13 @@ class EdgeFeatureHubConfigSpec extends Specification {
   def "i can pre-replace the repository and edge supplier and the context gets created as expected"() {
     given: "i have mocked the edge supplier"
       def mockRepo = Mock(InternalFeatureRepository)
-      def executor = Mock(ExecutorService)
       config.setRepository(mockRepo)
     when:
       def ctx  = config.init().get() as BaseClientContext
-    then:
+    then: "a client evaluated context starts the connection from the caller's thread, holding none of the repository's"
       ctx.edgeService == edgeClient
       ctx.repository == mockRepo
       1 * edgeClient.contextChange(null, '0') >> CompletableFuture.completedFuture(Readiness.Ready)
-      1 * mockRepo.getExecutor() >> executor
-      1 * executor.execute { Runnable r -> r.run() }
       0 * _
   }
 

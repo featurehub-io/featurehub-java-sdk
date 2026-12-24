@@ -15,6 +15,7 @@ class PassivePollingDelegateEdgeServiceSpec extends Specification {
   def setup() {
     inner = Mock(EdgeService)
     repo = Mock(InternalFeatureRepository)
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     executor = Executors.newSingleThreadExecutor()
     repo.getExecutor() >> executor
     repo.getReadiness() >> Readiness.Ready

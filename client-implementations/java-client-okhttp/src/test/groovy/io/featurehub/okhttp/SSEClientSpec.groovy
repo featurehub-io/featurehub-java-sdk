@@ -30,6 +30,7 @@ class SSEClientSpec extends Specification {
     mockEventSource = Mock(EventSource)
     retry = Mock(EdgeRetryService)
     repository = Mock(InternalFeatureRepository)
+    repository.applyForContext(*_) >> { a -> a[1].run(); true }
     envId = UUID.randomUUID()
     config = Mock(FeatureHubConfig)
     config.baseUrl() >> "http://special"
@@ -68,6 +69,7 @@ class SSEClientSpec extends Specification {
       1 * retry.edgeResult(EdgeConnectionState.SUCCESS, client)
       1 * config.getEnvironmentId() >> envId
       _ * retry.isStopped()
+      _ * repository.applyForContext(*_) >> { a -> a[1].run(); true }
       0 * _
   }
 
@@ -91,6 +93,7 @@ class SSEClientSpec extends Specification {
       2 * config.getEnvironmentId() >> envId
       0 * retry.edgeResult(EdgeConnectionState.SERVER_SAID_BYE, client)
       _ * retry.isStopped()
+      _ * repository.applyForContext(*_) >> { a -> a[1].run(); true }
       0 * _
   }
 
@@ -115,6 +118,7 @@ class SSEClientSpec extends Specification {
       2 * config.getEnvironmentId() >> envId
       _ * retry.isStopped()
       _ * retry.serverConnectTimeoutMs // how long a stream must stay open to count as working
+      _ * repository.applyForContext(*_) >> { a -> a[1].run(); true }
       0 * _
   }
 
@@ -136,6 +140,7 @@ class SSEClientSpec extends Specification {
       1 * config.getEnvironmentId() >> envId
       _ * retry.isStopped()
       _ * retry.serverConnectTimeoutMs // how long a stream must stay open to count as working
+      _ * repository.applyForContext(*_) >> { a -> a[1].run(); true }
       0 * _
   }
 
@@ -153,6 +158,7 @@ class SSEClientSpec extends Specification {
       1 * retry.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, client)
       _ * retry.isStopped()
       _ * retry.serverConnectTimeoutMs // how long a stream must stay open to count as working
+      _ * repository.applyForContext(*_) >> { a -> a[1].run(); true }
       0 * _
   }
 
@@ -426,6 +432,7 @@ class SSEClientSpec extends Specification {
       1 * config.isServerEvaluation() >> false
       1 * repository.getReadiness() >> Readiness.NotReady
       _ * retry.isStopped()
+      _ * repository.applyForContext(*_) >> { a -> a[1].run(); true }
       0 * _
       future.get() == Readiness.NotReady
       connectionsMade == 1

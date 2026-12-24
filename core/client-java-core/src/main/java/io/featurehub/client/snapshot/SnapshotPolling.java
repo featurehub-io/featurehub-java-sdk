@@ -60,11 +60,15 @@ public class SnapshotPolling {
     @NotNull public final String url;
     @NotNull public final Map<String, String> headers;
     final long generation;
+    // the context the request is for (its x-featurehub header)
+    @Nullable final String contextHeader;
 
-    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation) {
+    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation,
+            @Nullable String contextHeader) {
       this.url = url;
       this.headers = headers;
       this.generation = generation;
+      this.contextHeader = contextHeader;
     }
   }
 
@@ -106,7 +110,7 @@ public class SnapshotPolling {
       }
 
       requested = true;
-      return new Request(url, Collections.unmodifiableMap(headers), generation);
+      return new Request(url, Collections.unmodifiableMap(headers), generation, header);
     }
   }
 
@@ -146,6 +150,9 @@ public class SnapshotPolling {
    * @return true if the URL changed
    */
   public boolean contextChange(@Nullable String header) {
+    // the repository then ignores what a request for the old context brings (transport.context_of_features)
+    repository.currentContext(header);
+
     synchronized (lock) {
       this.header = header;
       final String next = sendContext ? url(baseUrl, attributesOf(header)) : baseUrl;
@@ -186,29 +193,31 @@ public class SnapshotPolling {
           return;
         }
 
-        etag = etagHeader != null ? etagHeader : (snapshot.getSha() != null ? SnapshotSha.etag(snapshot.getSha()) : null);
-        etagUrl = etag == null ? null : request.url;
-
         // applied holding the lock, so a context can't start changing between the check and the features reaching the
-        // repository (which would make it Ready with the old context's)
-        repository.updateFeatures(snapshot.getFeatures(), SOURCE);
+        // repository (which would make it Ready with the old context's), and only if the repository's context is still
+        // the request's: it changes before we are told
+        if (!repository.applyForContext(request.contextHeader, () -> {
+          etag = etagHeader != null ? etagHeader : (snapshot.getSha() != null ? SnapshotSha.etag(snapshot.getSha()) : null);
+          etagUrl = etag == null ? null : request.url;
+          repository.updateFeatures(snapshot.getFeatures(), SOURCE);
+        })) {
+          log.trace("[featurehub-sdk] ignoring a snapshot for a context that has since changed");
+        }
       }
     } else if (status == 304) {
       log.trace("[featurehub-sdk] no change");
     } else if (status >= 400 && status < 500 && status != 429) {
       synchronized (lock) {
         // a rejection of a context that has since been replaced says nothing about the new one, which is asked for next
-        if (request.generation != generation) {
+        if (request.generation != generation || !repository.applyForContext(request.contextHeader, () -> {
+          stopped = true;
+          log.error("[featurehub-sdk] the features server rejected the request ({}), polling has stopped", status);
+          repository.notify(SSEResultState.FAILURE, SOURCE);
+        })) {
           log.warn("[featurehub-sdk] the features server rejected the request ({}) for a context that has since changed",
             status);
-          return;
         }
-
-        stopped = true;
       }
-
-      log.error("[featurehub-sdk] the features server rejected the request ({}), polling has stopped", status);
-      repository.notify(SSEResultState.FAILURE, SOURCE);
     } else {
       // 5xx and 429 (your server, or a gateway in front of it, may rate-limit): retried
       log.warn("[featurehub-sdk] the features server answered {}, polling again at the next interval", status);

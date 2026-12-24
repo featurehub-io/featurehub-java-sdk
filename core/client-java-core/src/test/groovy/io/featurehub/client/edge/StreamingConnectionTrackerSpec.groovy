@@ -19,6 +19,7 @@ class StreamingConnectionTrackerSpec extends Specification {
 
   def setup() {
     repository = Mock(InternalFeatureRepository)
+    repository.applyForContext(*_) >> { a -> a[1].run(); true }
     config = Mock(FeatureHubConfig)
     retryer = Mock(EdgeRetryService)
     reconnector = Mock(EdgeReconnector)

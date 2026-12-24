@@ -24,6 +24,9 @@ class ServerEvalContextSpec extends Specification {
       scc.clear().build().get()
     then: ""
       2 * repo.contextChanging()
+      // recorded before the edge is told, so an answer for the old context is ignored (transport.context_of_features)
+      1 * repo.currentContext('userkey=fred')
+      1 * repo.currentContext(null)
       2 * edge.contextChanging(_, _)
       3 * edge.contextAttributes(_)
       _ * repo.isConnectionFailed() >> false

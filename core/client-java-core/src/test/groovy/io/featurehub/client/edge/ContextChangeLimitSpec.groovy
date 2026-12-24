@@ -19,6 +19,7 @@ class ContextChangeLimitSpec extends Specification {
   StreamingEdgeService<String> edge
 
   def setup() {
+    repository.applyForContext(*_) >> { a -> a[1].run(); true }
     config.isServerEvaluation() >> true
     repository.getReadiness() >> Readiness.Stale
     edge = new StreamingEdgeService<String>(repository, config, retryer) {

@@ -293,11 +293,18 @@ public class FeatureStateBase<K> implements FeatureState<K> {
 
     feature.key = featureState.getKey();
 
-    Object oldValue = feature.fs == null ? null : feature.fs.getValue();
+    final io.featurehub.sse.model.FeatureState old = feature.fs;
+    Object oldValue = old == null ? null : old.getValue();
     boolean wasLocked = isLocked();
     feature.fs = featureState;
     Object value = convertToRespectiveType(featureState);
-    if (FeatureStateUtils.changed(oldValue, value) || wasLocked != isLocked()) {
+    // featurehub-protocol.yaml repository.feature_changes: with strategies, the value for a context can change when
+    // they do, or when only the id does, as percentages are worked out from it
+    final boolean evaluatesDifferently = old != null && (
+      !FeatureStateUtils.sameStrategies(old.getStrategies(), featureState.getStrategies()) ||
+        (!Objects.equals(old.getId(), featureState.getId()) &&
+          !FeatureStateUtils.sameStrategies(featureState.getStrategies(), null)));
+    if (FeatureStateUtils.changed(oldValue, value) || wasLocked != isLocked() || evaluatesDifferently) {
       notifyListeners();
     }
     return this;

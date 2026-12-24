@@ -32,6 +32,7 @@ class RestClientSpec extends Specification {
   def setup() {
     featureService = Mock()
     repo = Mock()
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
     config = Mock()
     retryer = Mock()

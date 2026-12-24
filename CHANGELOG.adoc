@@ -57,6 +57,20 @@ Changed behaviour:
   FeatureHub's next full set arrives; it was ignored until its version passed the old one's. A set holding a key twice
   (several API keys) takes the highest version. In read-only mode the store's set replaces what is held, whatever the
   versions.
+- A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the
+  same version too, as FeatureHub sends it: the old key holds nothing, and listeners of both keys are told. A later
+  delete finds it by its id. After a full set renamed a feature, its delete was ignored and it kept being served.
+- A feature whose strategies alone change, at the same version, replaces the one held (in the snapshot store's copy
+  too), and listeners are told when the strategies or, with strategies, the id change, as a context's value can.
+- A late delete of a feature's old id no longer finds the feature made again with that key, however the old one went.
+- Features, deletes, failures and a stale environment that a request or connection for a server evaluated context's
+  earlier attributes brings are ignored once they have changed, as is a rejection that arrives just as they change.
+  An edge service you write yourself can do the same with a `FeatureReceiver` (`repository.receiverFor(header)`).
+- With polling and a client evaluated key, building several first contexts at once could hang for good: each
+  `build()` held a thread of the repository's pool waiting for the first request, which then had none to run on.
+  `build().get()` now waits in your own thread.
+- After `setRepository`, passive polling asks for a refresh when a feature is read, and usage plugins are told of
+  evaluations from the new repository.
 - A feature whose lock alone changes, at the same version, replaces the one held (in the snapshot store's copy too);
   the change was ignored.
 - Passive polling: reading a feature that isn't held asks for a refresh too (at most once an interval), so a failed

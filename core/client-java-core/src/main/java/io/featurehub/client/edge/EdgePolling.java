@@ -58,11 +58,15 @@ public class EdgePolling {
      */
     @NotNull public final Map<String, String> headers;
     final long generation;
+    // the context the request is for (its x-featurehub header), taken with its contextSha and ETag
+    @Nullable final String contextHeader;
 
-    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation) {
+    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation,
+            @Nullable String contextHeader) {
       this.url = url;
       this.headers = headers;
       this.generation = generation;
+      this.contextHeader = contextHeader;
     }
   }
 
@@ -112,7 +116,7 @@ public class EdgePolling {
       requested = true;
 
       return new Request(EdgeRequest.pollingUrl(config, contextSha), Collections.unmodifiableMap(headers),
-        contextGeneration);
+        contextGeneration, xFeaturehubHeader);
     }
   }
 
@@ -122,6 +126,9 @@ public class EdgePolling {
    * @return true if the context is not the one already being polled for
    */
   public boolean contextChange(@Nullable String header, @NotNull String sha) {
+    // the repository then ignores what a request for the old context brings (transport.context_of_features)
+    repository.currentContext(header);
+
     synchronized (lock) {
       final boolean changed = !sha.equals(contextSha) || (header == null ? xFeaturehubHeader != null :
         !header.equals(xFeaturehubHeader));
@@ -203,18 +210,26 @@ public class EdgePolling {
           return;
         }
 
-        etag = etagHeader;
+        final Integer pollInterval = smallest;
 
-        // with a configured interval of 0 (poll once) a pollInterval does not start polling again
-        if (configuredIntervalMs > 0) {
-          intervalMs = smallest == null ? configuredIntervalMs : smallest * 1000L;
-        }
+        // and only if the repository's context is still the request's: it changes before we are told
+        // (transport.context_of_features)
+        if (!repository.applyForContext(request.contextHeader, () -> {
+          etag = etagHeader;
 
-        repository.updateFeatures(states, SOURCE);
+          // with a configured interval of 0 (poll once) a pollInterval does not start polling again
+          if (configuredIntervalMs > 0) {
+            intervalMs = pollInterval == null ? configuredIntervalMs : pollInterval * 1000L;
+          }
 
-        if (status == 236) {
-          stopForGood();
-          repository.markEnvironmentStale();
+          repository.updateFeatures(states, SOURCE);
+
+          if (status == 236) {
+            stopForGood();
+            repository.markEnvironmentStale();
+          }
+        })) {
+          log.trace("[featurehub-sdk] ignoring a polling response for a context that has since changed");
         }
       }
     } else if (status == 304) {
@@ -224,15 +239,14 @@ public class EdgePolling {
       // the key is rejected, 429 included: it will not change by asking again. A rejection of a context that has since
       // been replaced (its header, say) says nothing about the new one, which is asked for next
       synchronized (lock) {
-        if (request.generation != contextGeneration) {
+        if (request.generation != contextGeneration || !repository.applyForContext(request.contextHeader, () -> {
+          log.error("[featurehub-sdk] FeatureHub rejected the request ({}), polling has stopped", status);
+          stopForGood();
+          repository.notify(SSEResultState.FAILURE, SOURCE);
+        })) {
           log.warn("[featurehub-sdk] FeatureHub rejected the request ({}) for a context that has since changed", status);
-          return;
         }
       }
-
-      log.error("[featurehub-sdk] FeatureHub rejected the request ({}), polling has stopped", status);
-      stopForGood();
-      repository.notify(SSEResultState.FAILURE, SOURCE);
     } else {
       log.warn("[featurehub-sdk] FeatureHub answered {}, polling again at the next interval", status);
     }

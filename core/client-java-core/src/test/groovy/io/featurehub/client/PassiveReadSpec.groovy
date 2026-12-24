@@ -59,6 +59,41 @@ class PassiveReadSpec extends Specification {
       1 * edge.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
   }
 
+  def "after setRepository, reading a feature that isn't held still asks for a refresh"() {
+    given:
+      def mine = new ClientFeatureRepository(1)
+      config.setRepository(mine)
+      def ctx = config.newContext().build().get(1, TimeUnit.SECONDS)
+    when:
+      ctx.feature('ling').flag
+    then:
+      1 * edge.poll() >> CompletableFuture.completedFuture(Readiness.NotReady)
+    cleanup:
+      mine.close()
+  }
+
+  def "after setRepository, reading a held feature still asks for a refresh, and usage plugins are told"() {
+    given:
+      def mine = new ClientFeatureRepository(1)
+      def told = new java.util.concurrent.CopyOnWriteArrayList<io.featurehub.client.usage.UsageEvent>()
+      config.registerUsagePlugin(new io.featurehub.client.usage.UsagePlugin() {
+        @Override
+        void send(io.featurehub.client.usage.UsageEvent event) { told << event }
+      })
+      config.setRepository(mine)
+      def ctx = config.newContext().build().get(1, TimeUnit.SECONDS)
+      mine.updateFeatures([ling()], 'featurehub-edge')
+    when:
+      ctx.feature('ling').flag
+      def deadline = System.currentTimeMillis() + 2000
+      while (told.empty && System.currentTimeMillis() < deadline) { Thread.sleep(10) }
+    then:
+      (1.._) * edge.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
+      !told.empty
+    cleanup:
+      mine.close()
+  }
+
   def "awaiting_features: no request once the configuration is closed"() {
     given:
       def ctx = config.newContext().build().get(1, TimeUnit.SECONDS)

@@ -31,6 +31,7 @@ class RestClientSpec extends Specification {
   def setup() {
     config = Mock()
     repo = Mock()
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
     config.repository >> repo
     mockWebServer = new MockWebServer()

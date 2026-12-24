@@ -309,6 +309,30 @@ class RolloutStrategyVectorsSpec extends Specification {
       '^\\$\\.$'       | '$.'              || true
       '^}$'            | '}'               || true
       '^]$'            | ']'               || true
+      // rollout-strategies.yaml 2.1.2: without flags \p, \P and \k are plain letters
+      '^\\p{L}$'       | 'o'               || false
+      '^\\pL$'         | 'pL'              || true
+      '^\\p{2}$'       | 'pp'              || true
+      '^[\\p{L}]$'     | 'L'               || true
+      '^[\\p{L}]$'     | 'o'               || false
+      '^\\P{L}$'       | 'P{L}'            || true
+      '^\\P{L}$'       | '1'               || false
+      '^\\k$'          | 'k'               || true
+      '^\\k<a>$'       | 'k<a>'            || true
+  }
+
+  @Unroll
+  def "unicode_vectors: #conditional #values against #supplied is #result, comparing code units"() {
+    expect:
+      evaluate('STRING', conditional, values, [supplied]) == result
+    where:
+      conditional   | values        | supplied        || result
+      // rollout-strategies.yaml 2.1.2 matchers.unicode_vectors: a composed \u00e9 and e followed by \u0301 differ
+      'EQUALS'      | ['\u00e9']    | 'e\u0301'       || false
+      'NOT_EQUALS'  | ['\u00e9']    | 'e\u0301'       || true
+      'ENDS_WITH'   | ['\u00e9']    | 'cafe\u0301'    || false
+      'STARTS_WITH' | ['e']         | 'e\u0301'       || true
+      'INCLUDES'    | ['\u0301']    | 'e\u0301'       || true
   }
 
 

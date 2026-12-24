@@ -133,14 +133,15 @@ public class FeatureSnapshotStore implements RawUpdateFeatureListener {
     synchronized (lock) {
       final FeatureState held = copy.get(feature.getId());
 
-      // featurehub-protocol.yaml repository.update_rule
+      // featurehub-protocol.yaml repository.update_rule: the copy is by id, so a renamed feature replaces itself
       if (held != null) {
         final long heldVersion = held.getVersion() == null ? -1 : held.getVersion();
         final long version = feature.getVersion() == null ? -1 : feature.getVersion();
 
         if (heldVersion > version || (heldVersion == version && Objects.equals(held.getValue(), feature.getValue())
             && Objects.equals(held.getV(), feature.getV()) && Objects.equals(held.getL(), feature.getL())
-            && held.getType() == feature.getType())) {
+            && Objects.equals(held.getKey(), feature.getKey()) && held.getType() == feature.getType()
+            && FeatureStateUtils.sameStrategies(held.getStrategies(), feature.getStrategies()))) {
           return;
         }
       }

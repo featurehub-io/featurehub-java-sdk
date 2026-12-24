@@ -14,6 +14,7 @@ class SnapshotClientSpec extends Specification {
   static String body = '{"sha":"s1","features":[{"id":"00000000-0000-4000-8000-00000000000a","key":"ling","l":false,"version":2,"type":"BOOLEAN","value":true}]}'
 
   def setup() {
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
     repo.getReadiness() >> Readiness.NotReady
   }

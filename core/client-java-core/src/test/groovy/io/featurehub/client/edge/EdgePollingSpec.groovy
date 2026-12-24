@@ -30,6 +30,7 @@ class EdgePollingSpec extends Specification {
     serverEvaluation = true
     apiKeys = ['ling/kwong']
     repo = Mock(InternalFeatureRepository)
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
     config = Mock(FeatureHubConfig)
     config.baseUrl() >> 'http://edge.omu.co'

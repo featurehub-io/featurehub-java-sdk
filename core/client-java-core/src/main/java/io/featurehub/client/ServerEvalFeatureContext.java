@@ -58,6 +58,9 @@ public class ServerEvalFeatureContext extends BaseClientContext {
     if (newHeader != null || xHeader != null) {
       if ((newHeader != null && xHeader == null) || newHeader == null || !newHeader.equals(xHeader)) {
         xHeader = newHeader;
+        // first, so anything a request for the old context brings from now on is ignored
+        // (featurehub-protocol.yaml transport.context_of_features)
+        repository.currentContext(newHeader);
 
         // once the connection has stopped for good nothing can be fetched, so the context is only recorded
         // (featurehub-protocol.yaml providers.context_change)
