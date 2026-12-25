@@ -127,7 +127,9 @@ Changed behaviour:
   failing stays deleted.
 - Rollout strategies follow version 2.1.0 of the rules: a date-time offset can be up to 23:59, and REGEX patterns are
   read as JavaScript reads them (for example `\s`, `.`, `\b`, `[^]` and `{,2}`), with patterns JavaScript rejects never
-  matching.
+  matching. So are back references to a group that took no part, and group names with `_`, `$` or letters outside ASCII. Some
+  look-behinds with an unlimited repeat, which Java can't run or gets wrong (for example with a `|` in them), never
+  match, nor does a value too long for Java's regex engine. Compiled patterns are kept, rather than compiled at every match.
 - `fhConfig.close()` closes the stores, listeners and interceptors registered with the config, and stops its
   repository's threads. A repository given to `setRepository` is left for you to close.
 - `waitForReady` returns true when the connection has stopped for good but the features arrived (`Stale`), and false at
