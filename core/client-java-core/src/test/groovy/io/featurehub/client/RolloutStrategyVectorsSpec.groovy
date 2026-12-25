@@ -319,6 +319,25 @@ class RolloutStrategyVectorsSpec extends Specification {
       '^\\P{L}$'       | '1'               || false
       '^\\k$'          | 'k'               || true
       '^\\k<a>$'       | 'k<a>'            || true
+      'a(?<=a)?'       | 'a'               || false
+      'a(?=b)?'        | 'a'               || true
+      // rollout-strategies.yaml 2.1.3: \\k<name> with a named group, and \\x and \\u without their hex digits
+      '^(?<a>x)\\k<a>$' | 'xx'            || true
+      '^\\x$'          | 'x'               || true
+      '^\\x4$'         | 'x4'              || true
+      '^\\x41$'        | 'A'               || true
+      '^\\u$'          | 'u'               || true
+      '^\\u12$'        | 'u12'             || true
+      '^\\u0041$'      | 'A'               || true
+      // rollout-strategies.yaml 2.1.4: \\u{2} is u repeated, in a class it is its letters, and after \\\\ u is a letter
+      '^\\u{2}$'       | 'uu'              || true
+      '^[\\u{2}]$'     | '2'               || true
+      '^\\\\u{2}$'     | '\\uu'           || true
+      // matchers.regex allows these three to differ where the SDK documents it, as README.adoc does: Java reads an
+      // emoji as one character, where JavaScript reads its two UTF-16 units
+      '^.$'            | '\uD83C\uDF4D'   || true
+      '^..$'           | '\uD83C\uDF4D'   || false
+      '^[\uD83C\uDF4D]$' | '\uD83C\uDF4D' || true
   }
 
   @Unroll

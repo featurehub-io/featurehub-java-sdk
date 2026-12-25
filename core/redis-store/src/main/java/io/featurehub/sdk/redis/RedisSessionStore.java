@@ -7,6 +7,7 @@ import io.featurehub.client.FeatureSetSha;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.RawUpdateFeatureListener;
 import io.featurehub.client.utils.FeatureStateJson;
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.FeatureState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -302,7 +303,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
         repository.updateFeatures(read, true, SOURCE);
       }
     } catch (Exception e) {
-      log.warn("[featurehub-sdk] unable to read features from Redis, keeping the features held", e);
+      log.warn("[featurehub-sdk] unable to read features from Redis, keeping the features held: {}", SafeLog.error(e));
     }
   }
 
@@ -344,7 +345,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
         }
       }
     } catch (Exception e) {
-      log.warn("[featurehub-sdk] unable to read features from Redis, carrying on without them", e);
+      log.warn("[featurehub-sdk] unable to read features from Redis, carrying on without them: {}", SafeLog.error(e));
     } finally {
       if (firstRead) {
         writeKept();
@@ -777,7 +778,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
         failure = null; // another process wrote in between
       } catch (Exception e) {
         failure = e;
-        log.warn("[featurehub-sdk] unable to write features to Redis, trying again", e);
+        log.warn("[featurehub-sdk] unable to write features to Redis, trying again: {}", SafeLog.error(e));
       }
     }
 
@@ -842,9 +843,9 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
       @Nullable String json, @NotNull InternalFeatureRepository repo) {
     if (json == null || json.isEmpty()) return null;
     try {
-      return repo.getJsonObjectMapper().readFeatureStates(json);
+      return FeatureStateJson.readFeatures(repo.getJsonObjectMapper(), json);
     } catch (Exception e) {
-      log.warn("[featurehub-sdk] unreadable features in Redis, ignoring them", e);
+      log.warn("[featurehub-sdk] unreadable features in Redis, ignoring them: {}", SafeLog.error(e));
       return null;
     }
   }
@@ -856,7 +857,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
       // "" is a value, which the mapper may leave out
       return FeatureStateJson.writeFeatures(repo.getJsonObjectMapper(), features);
     } catch (Exception e) {
-      log.warn("[featurehub-sdk] unable to write features as JSON for Redis", e);
+      log.warn("[featurehub-sdk] unable to write features as JSON for Redis: {}", SafeLog.error(e));
       return null;
     }
   }

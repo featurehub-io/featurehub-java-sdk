@@ -101,7 +101,9 @@ public class SnapshotPolling {
       headers.put("Accept", "application/json");
 
       customHeaders.get().forEach((name, value) -> {
-        if (!(etag != null && name.equalsIgnoreCase("If-None-Match")) && !name.equalsIgnoreCase("Accept")) {
+        // client.request.headers.precedence: the application's own If-None-Match is never sent, ETag or not: a 304 to a
+        // first request would leave the client with no features
+        if (!name.equalsIgnoreCase("If-None-Match") && !name.equalsIgnoreCase("Accept")) {
           headers.put(name, value);
         }
       });

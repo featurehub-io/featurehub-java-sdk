@@ -1,6 +1,7 @@
 package io.featurehub.sdk.yaml;
 
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.utils.SafeLog;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
@@ -70,7 +71,7 @@ class YamlLoader {
         return Collections.emptyMap();
       }
     } catch (Exception e) {
-      log.error("Failed to load YAML file {}", yamlFile.getAbsolutePath(), e);
+      log.error("Failed to load YAML file {}: {}", yamlFile.getAbsolutePath(), SafeLog.error(e));
       return Collections.emptyMap();
     }
   }

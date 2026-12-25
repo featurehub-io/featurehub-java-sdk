@@ -185,6 +185,27 @@ class FeatureSnapshotStoreSpec extends Specification {
       store.featureSnapshot(null, true).snapshot.features*.key == ['kwong-pastry-colour']
   }
 
+  def "snapshot-store-out-of-date-store: a #source's #how from before FeatureHub's rename does not change the copy"() {
+    given:
+      def store = new FeatureSnapshotStore(config)
+      repo.updateFeatures([colour().key('kwong-pastry-colour')], 'featurehub-edge')
+    when:
+      apply(repo, colour(), source)
+    then:
+      repo.getFeat('kwong-pastry-colour').string == 'blue'
+      !repo.getFeat('colour').exists()
+      store.featureSnapshot(null, true).snapshot.features*.key == ['kwong-pastry-colour']
+    when: "the store then has a newer version, which is applied"
+      apply(repo, colour(2, 'tofu').key('kwong-pastry-newer'), source)
+    then:
+      store.featureSnapshot(null, true).snapshot.features*.key == ['kwong-pastry-newer']
+    where:
+      how             | source             | apply
+      'full set'      | 'redis-store'      | { ClientFeatureRepository r, FeatureState f, String s -> r.updateFeatures([f], s) }
+      'single update' | 'redis-store'      | { ClientFeatureRepository r, FeatureState f, String s -> r.updateFeature(f, s) }
+      'full set'      | 'local-session-store' | { ClientFeatureRepository r, FeatureState f, String s -> r.updateFeatures([f], s) }
+  }
+
   def "a same-version update is taken only when its value, v or type differ"() {
     given:
       def store = new FeatureSnapshotStore(config)

@@ -16,6 +16,9 @@ import java.util.List;
  * no quantifier is itself; in a class, a hyphen next to a class escape is itself, and [ and && are themselves. What
  * JavaScript rejects (a possessive quantifier, inline flags, an atomic group, a range out of order, an unclosed group)
  * gives null, and never matches.
+ *
+ * <p>A known difference, documented as matchers.regex allows: Java reads a character outside the Basic Multilingual
+ * Plane (an emoji) as one, where JavaScript reads its two UTF-16 units, so ^.$ matches one emoji here and ^..$ does not.
  */
 final class JsRegex {
   private JsRegex() {}

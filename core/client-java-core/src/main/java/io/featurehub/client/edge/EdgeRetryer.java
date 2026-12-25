@@ -1,6 +1,7 @@
 package io.featurehub.client.edge;
 
 import io.featurehub.client.FeatureHubConfig;
+import io.featurehub.client.utils.FeatureStateJson;
 import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.FeatureHubValidationException;
 import io.featurehub.client.InternalFeatureRepository;
@@ -288,13 +289,12 @@ public class EdgeRetryer implements EdgeRetryService {
     try {
       if (data != null) {
         if (state == SSEResultState.FEATURES) {
-          List<FeatureState> features =
-            repository.getJsonObjectMapper().readFeatureStates(data);
+          List<FeatureState> features = FeatureStateJson.readFeatures(repository.getJsonObjectMapper(), data);
           features.forEach(f -> f.setEnvironmentId(environmentId));
           repository.updateFeatures(features, "streaming");
         } else {
           if (state == SSEResultState.FEATURE) {
-            FeatureState fs = repository.getJsonObjectMapper().readValue(data, FeatureState.class);
+            FeatureState fs = FeatureStateJson.readFeature(repository.getJsonObjectMapper(), data);
             fs.setEnvironmentId(environmentId);
             repository.updateFeature(fs, "streaming");
           } else if (state == SSEResultState.DELETE_FEATURE) {

@@ -70,7 +70,20 @@ Changed behaviour:
   error (OKHttp's, Jersey's, a JSON parser's) only as what kind of error it is, as its text often has the URL or the
   body. A feature's key is only logged if it has nothing but letters, digits, `_`, `.` and `-`, its version only if it
   is a number, and its value never. A URL OKHttp refuses is a failed request: polling and the feature updater threw
-  OKHttp's error, which quotes it.
+  OKHttp's error, which quotes it. The local YAML and Redis stores follow the same rule.
+- Once FeatureHub has sent its features, a store's copy of a feature at the version held but with another key or type
+  (from before a rename, say) changes nothing, in the repository or the snapshot store's copy: it undid the rename.
+  A store's newer version is still applied. With a server evaluated key this starts again when the context changes.
+- What a store reads that has entries but not one valid feature (`[{}]`, say) is ignored, not taken as an empty set
+  that removes every feature.
+- A local YAML store created after FeatureHub has sent its features is ignored, with a warning: it removed every
+  feature not in the file.
+- A feature whose version is not a number, `"5"` included, is invalid and skipped, and the other features are
+  applied. Text failed the whole update, and `"5"` was taken as 5.
+- The snapshot client never sends an `If-None-Match` header of the application's own: a `304` to the first request
+  left it with no features.
+- A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
+  JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the
   same version too, as FeatureHub sends it: the old key holds nothing, and listeners of both keys are told. A later
   delete finds it by its id. After a full set renamed a feature, its delete was ignored and it kept being served.

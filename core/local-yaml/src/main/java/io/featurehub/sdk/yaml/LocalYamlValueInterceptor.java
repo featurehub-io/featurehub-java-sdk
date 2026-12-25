@@ -4,6 +4,7 @@ import io.featurehub.client.ExtendedFeatureValueInterceptor;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.utils.Conversion;
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.FeatureState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -91,7 +92,7 @@ public class LocalYamlValueInterceptor implements ExtendedFeatureValueIntercepto
         loadFile();
       }
     } catch (Exception e) {
-      log.error("Failed to check {} for changes", yamlFile.getAbsolutePath(), e);
+      log.error("Failed to check {} for changes: {}", yamlFile.getAbsolutePath(), SafeLog.error(e));
     }
   }
 

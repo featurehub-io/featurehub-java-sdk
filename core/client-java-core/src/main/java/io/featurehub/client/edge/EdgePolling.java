@@ -3,6 +3,7 @@ package io.featurehub.client.edge;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.InternalFeatureRepository;
+import io.featurehub.client.utils.FeatureStateJson;
 import io.featurehub.client.utils.SafeLog;
 import io.featurehub.javascript.JavascriptObjectMapper;
 import io.featurehub.sse.model.FeatureEnvironmentCollection;
@@ -303,7 +304,7 @@ public class EdgePolling {
         }
       }
 
-      return mapper.readFeatureCollection(body);
+      return FeatureStateJson.readFeatureCollection(mapper, body, (List<?>) raw);
     } catch (Exception e) {
       log.error("[featurehub-sdk] unable to read FeatureHub's response ({}), ignoring it", SafeLog.error(e));
       return null;
