@@ -1,5 +1,6 @@
 package io.featurehub.okhttp;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.edge.EdgeReconnector;
@@ -58,7 +59,7 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
         reqBuilder = new Request.Builder().url(url);
       } catch (IllegalArgumentException e) {
         // a malformed url, which every connection uses, so retrying won't fix it
-        log.error("[featurehub-sdk] cannot connect to {}", url, e);
+        log.error("[featurehub-sdk] cannot connect to {}: {}", SafeLog.url(url), SafeLog.error(e));
         connections.abandon(connection);
         return;
       }
@@ -71,7 +72,7 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
       } catch (IllegalArgumentException e) {
         // okhttp won't send this context's header (e.g. an attribute name it can't put in a header). Retrying won't
         // fix it, but another context may well connect, so we don't give up for good.
-        log.error("[featurehub-sdk] cannot connect to {} with this context", url, e);
+        log.error("[featurehub-sdk] cannot connect to {} with this context: {}", SafeLog.url(url), SafeLog.error(e));
         connections.rejected(connection);
         return;
       }
@@ -117,16 +118,18 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
                   // network error, so it must not carry its 200 as if it were a status Edge rejected us with
                   final int status = response == null || response.isSuccessful() ? 0 : response.code();
                   if (connections.connectionLost(connection, status, connector)) {
-                    log.trace("[featurehub-sdk] failed to connect to {} - {}", config.baseUrl(), response, t);
+                    // okhttp's response and error both have the URL, so only the status and the kind of error are logged
+                    log.trace("[featurehub-sdk] failed to connect to {} - {}: {}", SafeLog.url(config.baseUrl()),
+                      response == null ? "no response" : response.code(), SafeLog.error(t));
                   } else {
-                    log.trace("[featurehub-sdk] superseded connection failed, ignoring", t);
+                    log.trace("[featurehub-sdk] superseded connection failed, ignoring: {}", SafeLog.error(t));
                   }
                 }
 
                 @Override
                 public void onOpen(@NotNull EventSource eventSource, @NotNull Response response) {
                   connection.opened();
-                  log.trace("[featurehub-sdk] connected to {}", config.baseUrl());
+                  log.trace("[featurehub-sdk] connected to {}", SafeLog.url(config.baseUrl()));
                 }
               });
 
@@ -138,13 +141,13 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
       connections.abandon(connection);
       return;
     } catch (Throwable e) {
-      log.error("failed", e);
+      log.error("[featurehub-sdk] failed to connect: {}", SafeLog.error(e));
     }
 
     if (source == null) {
       // we failed to even create the connection, try again later
       if (connections.connectionLost(connection, 0, this)) {
-        log.error("Unable to connect to {}", this.config.getRealtimeUrl());
+        log.error("[featurehub-sdk] unable to connect to {}", SafeLog.url(this.config.getRealtimeUrl()));
       }
     } else if (!connections.attach(connection, source)) {
       // the context changed or we were closed while connecting

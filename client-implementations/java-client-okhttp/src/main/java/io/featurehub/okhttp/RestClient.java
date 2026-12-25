@@ -1,5 +1,6 @@
 package io.featurehub.okhttp;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.EdgeService;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
@@ -89,8 +90,17 @@ public class RestClient implements EdgeService {
       return CompletableFuture.completedFuture(repository.getReadiness());
     }
 
-    log.trace("request url is {}", request.url);
-    final Request.Builder reqBuilder = new Request.Builder().url(request.url);
+    log.trace("[featurehub-sdk] polling {}", SafeLog.url(request.url));
+    final Request.Builder reqBuilder;
+
+    try {
+      reqBuilder = new Request.Builder().url(request.url);
+    } catch (IllegalArgumentException e) {
+      // okhttp refuses the URL, and its error quotes it, so it is a failure like any other (request_url.in_logs)
+      polling.failure(request, e);
+      return CompletableFuture.completedFuture(repository.getReadiness());
+    }
+
     request.headers.forEach(reqBuilder::header);
 
     final CompletableFuture<Readiness> change = new CompletableFuture<>();

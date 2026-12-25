@@ -65,6 +65,12 @@ Changed behaviour:
   single feature or a delete changes nothing (stores are still told). A full set whose listener changes the context is
   the previous context's: readiness stays `Stale` until the new context's arrives.
 - After a context changes and changes back, what a request for the first one brings is still ignored.
+- Nothing the SDK logs, at any level, and no error it gives the application, has a URL's user and password or query,
+  an API key or the user's context. A URL is logged as its host and its path up to `/features`, and another library's
+  error (OKHttp's, Jersey's, a JSON parser's) only as what kind of error it is, as its text often has the URL or the
+  body. A feature's key is only logged if it has nothing but letters, digits, `_`, `.` and `-`, its version only if it
+  is a number, and its value never. A URL OKHttp refuses is a failed request: polling and the feature updater threw
+  OKHttp's error, which quotes it.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the
   same version too, as FeatureHub sends it: the old key holds nothing, and listeners of both keys are told. A later
   delete finds it by its id. After a full set renamed a feature, its delete was ignored and it kept being served.

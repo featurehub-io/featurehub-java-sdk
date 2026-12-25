@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
@@ -136,7 +137,7 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
       try {
         readiness = request.call().get();
       } catch (Exception e) {
-        log.error("failed to poll", e);
+        log.error("[featurehub-sdk] failed to poll: {}", SafeLog.error(e));
         readiness = repo.getReadiness();
       }
 

@@ -1,5 +1,6 @@
 package io.featurehub.client.edge;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
 import org.jetbrains.annotations.NotNull;
@@ -173,7 +174,7 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
         source.close();
       }
     } catch (Exception e) {
-      log.trace("[featurehub-sdk] failed to close connection", e);
+      log.trace("[featurehub-sdk] failed to close connection: {}", SafeLog.error(e));
     }
   }
 
@@ -222,7 +223,7 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
       // ignored if we were closed while connecting (which may be why it failed) or the context changed, as that
       // has made its own connection
       if (connections.connectionLost(connection, statusOf(e), this)) {
-        log.info("[featurehub-sdk] failed to connect to {}", config.getRealtimeUrl(), e);
+        log.info("[featurehub-sdk] failed to connect to {}: {}", SafeLog.url(config.getRealtimeUrl()), SafeLog.error(e));
       }
 
       return;
@@ -235,7 +236,7 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
     }
 
     connection.opened();
-    log.trace("[featurehub-sdk] connected to {}", config.getRealtimeUrl());
+    log.trace("[featurehub-sdk] connected to {}", SafeLog.url(config.getRealtimeUrl()));
 
     // once replaced (e.g. by a context change) we stop as soon as the read returns
     while (!source.isClosed() && !retryer.isStopped() && connections.isCurrent(connection)) {
@@ -255,7 +256,7 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
         // if we are no longer the current connection we were deliberately closed (e.g. by a context change). A stream
         // that was working (e.g. quiet until our read timeout) reconnects straight away, otherwise we back off.
         if (connections.connectionLost(connection, statusOf(e), this)) {
-          log.error("failed read", e);
+          log.error("[featurehub-sdk] failed read: {}", SafeLog.error(e));
         }
 
         closeQuietly(source);

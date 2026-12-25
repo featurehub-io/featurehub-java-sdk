@@ -3,6 +3,7 @@ package io.featurehub.client.snapshot;
 import io.featurehub.client.FeatureStateUtils;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.edge.EdgeRequest;
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.SSEResultState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -227,8 +228,8 @@ public class SnapshotPolling {
   }
 
   public void failure(@NotNull Request request, @NotNull Throwable e) {
-    log.warn("[featurehub-sdk] unable to fetch features: {}", e.getMessage());
-    log.trace("[featurehub-sdk] snapshot failure", e);
+    // an HTTP client's error often has the URL, so only its kind is logged (featurehub_edge.request_url.in_logs)
+    log.warn("[featurehub-sdk] unable to fetch features from {}: {}", SafeLog.url(baseUrl), SafeLog.error(e));
   }
 
   public long currentIntervalMs() {

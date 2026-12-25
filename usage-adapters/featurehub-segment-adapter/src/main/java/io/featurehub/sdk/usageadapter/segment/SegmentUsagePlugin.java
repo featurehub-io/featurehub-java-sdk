@@ -93,7 +93,8 @@ public class SegmentUsagePlugin extends UsagePlugin implements SegmentAnalyticsS
     if (event instanceof UsageEventName) {
       final String userId = event.getUserKey() == null ? "anonymous" : event.getUserKey();
 
-      log.trace("segment event {} with key {}", ((UsageEventName) event).getEventName(), userId);
+      // the user's key is not logged (featurehub-protocol.yaml featurehub_edge.request_url.in_logs)
+      log.trace("segment event {}", ((UsageEventName) event).getEventName());
 
       final TrackMessage.Builder builder =
         TrackMessage.builder(((UsageEventName) event).getEventName()).userId(userId).context(event.toMap());

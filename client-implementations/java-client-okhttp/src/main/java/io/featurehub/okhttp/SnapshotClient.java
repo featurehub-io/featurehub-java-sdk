@@ -1,5 +1,6 @@
 package io.featurehub.okhttp;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.EdgeFeatureHubConfig;
 import io.featurehub.client.EdgeService;
 import io.featurehub.client.FeatureHubConfig;
@@ -74,7 +75,16 @@ public class SnapshotClient implements EdgeService {
       return CompletableFuture.completedFuture(repository.getReadiness());
     }
 
-    final Request.Builder builder = new Request.Builder().url(request.url);
+    final Request.Builder builder;
+
+    try {
+      builder = new Request.Builder().url(request.url);
+    } catch (IllegalArgumentException e) {
+      // okhttp refuses the URL, and its error quotes it, so it is a failure like any other (request_url.in_logs)
+      polling.failure(request, e);
+      return CompletableFuture.completedFuture(repository.getReadiness());
+    }
+
     request.headers.forEach(builder::header);
 
     final CompletableFuture<Readiness> change = new CompletableFuture<>();

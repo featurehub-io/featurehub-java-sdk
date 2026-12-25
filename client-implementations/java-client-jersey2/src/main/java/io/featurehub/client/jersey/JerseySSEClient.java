@@ -1,5 +1,6 @@
 package io.featurehub.client.jersey;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.edge.BlockingStreamEdgeService;
@@ -115,7 +116,7 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
       request = request.header("X-SDK", SdkVersion.sdkVersionHeader(SDK));
     }
 
-    log.trace("[featurehub-sdk] connecting to {}", url);
+    log.trace("[featurehub-sdk] connecting to {}", SafeLog.url(url));
 
     return request.get(EventInput.class);
   }
@@ -184,7 +185,7 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
       try {
         client.close();
       } catch (Exception e) {
-        log.trace("[featurehub-sdk] failed to close client", e);
+        log.trace("[featurehub-sdk] failed to close client: {}", SafeLog.error(e));
       }
     });
   }

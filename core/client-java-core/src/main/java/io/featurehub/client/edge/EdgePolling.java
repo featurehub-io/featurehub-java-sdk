@@ -3,6 +3,7 @@ package io.featurehub.client.edge;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.InternalFeatureRepository;
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.javascript.JavascriptObjectMapper;
 import io.featurehub.sse.model.FeatureEnvironmentCollection;
 import io.featurehub.sse.model.FeatureState;
@@ -258,8 +259,8 @@ public class EdgePolling {
    * The request failed (could not connect, timed out...): the next poll retries.
    */
   public void failure(@NotNull Request request, @NotNull Throwable e) {
-    log.warn("[featurehub-sdk] unable to poll FeatureHub: {}", e.getMessage());
-    log.trace("[featurehub-sdk] polling failure", e);
+    // an HTTP client's error often has the URL, so only its kind is logged (featurehub_edge.request_url.in_logs)
+    log.warn("[featurehub-sdk] unable to poll FeatureHub at {}: {}", SafeLog.url(config.baseUrl()), SafeLog.error(e));
   }
 
   private void stopForGood() {
@@ -304,7 +305,7 @@ public class EdgePolling {
 
       return mapper.readFeatureCollection(body);
     } catch (Exception e) {
-      log.error("[featurehub-sdk] unable to read FeatureHub's response, ignoring it", e);
+      log.error("[featurehub-sdk] unable to read FeatureHub's response ({}), ignoring it", SafeLog.error(e));
       return null;
     }
   }

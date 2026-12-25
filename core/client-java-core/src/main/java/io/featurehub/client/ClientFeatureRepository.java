@@ -10,6 +10,7 @@ import io.featurehub.sse.model.FeatureRolloutStrategy;
 import io.featurehub.sse.model.SSEResultState;
 import io.featurehub.strategies.matchers.MatcherRegistry;
 import io.featurehub.strategies.percentage.PercentageMumurCalculator;
+import io.featurehub.client.utils.SafeLog;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -541,7 +542,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
    */
   private boolean validFeature(@Nullable io.featurehub.sse.model.FeatureState fs, @NotNull String source) {
     if (fs == null || fs.getKey() == null || fs.getVersion() == null || fs.getType() == null) {
-      log.warn("[featurehub-sdk] ignoring an invalid feature (no key, version or type) from {}: {}", source, fs);
+      // only its key and version, and those only if valid: a damaged answer can have a URL in any field
+      // (featurehub_edge.request_url.in_logs)
+      log.warn("[featurehub-sdk] ignoring an invalid feature (no key, version or type) from {}: key {}, version {}",
+        source, fs == null ? "none" : SafeLog.key(fs.getKey()), fs == null ? "none" : SafeLog.version(fs.getVersion()));
       return false;
     }
 
@@ -690,14 +694,15 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     try {
       listener.accept(value);
     } catch (Exception e) {
-      log.error("[featurehub-sdk] a listener failed when told {}", value, e);
+      // the application's own error is logged as it is, but not what it was told, which can hold a feature's value
+      log.error("[featurehub-sdk] a listener failed", e);
     }
   }
 
   @Override
   public void deleteFeature(
       @NotNull io.featurehub.sse.model.FeatureState readValue, @NotNull String source) {
-    log.trace("received delete feature {} from {}", readValue.getKey(), source);
+    log.trace("received delete feature {} from {}", SafeLog.key(readValue.getKey()), source);
 
     // only one of them is needed
     if (readValue.getKey() == null && readValue.getId() == null) {
@@ -784,7 +789,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       @NotNull io.featurehub.sse.model.FeatureState featureState,
       boolean force,
       @NotNull String source) {
-    log.trace("received update feature {} from {}", featureState.getKey(), source);
+    log.trace("received update feature {} from {}", SafeLog.key(featureState.getKey()), source);
 
     if (!validFeature(featureState, source)) {
       return false;
@@ -985,7 +990,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       try {
         handler.run();
       } catch (RuntimeException e) {
-        log.warn("[featurehub-sdk] failed to ask for features on reading {}", key, e);
+        log.warn("[featurehub-sdk] failed to ask for features on reading {}: {}", SafeLog.key(key), SafeLog.error(e));
       }
     }
   }

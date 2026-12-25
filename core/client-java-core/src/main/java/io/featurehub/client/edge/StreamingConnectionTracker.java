@@ -5,6 +5,7 @@ import io.featurehub.client.FeatureStateUtils;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.Readiness;
 import io.featurehub.sse.model.SSEResultState;
+import io.featurehub.client.utils.SafeLog;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
@@ -276,7 +277,7 @@ public class StreamingConnectionTracker<S> {
   public boolean process(@NotNull Connection<S> connection, @NotNull EdgeReconnector reconnector, @Nullable String type,
                          @Nullable String id, @Nullable String data) {
     if (!isCurrent(connection)) {
-      log.trace("[featurehub-sdk] ignoring event {} from superseded connection", type);
+      log.trace("[featurehub-sdk] ignoring an event from a superseded connection");
       return true;
     }
 
@@ -292,7 +293,7 @@ public class StreamingConnectionTracker<S> {
     // some libraries (e.g. Jersey) give an event with no data as empty rather than null
     if ((data == null || data.isEmpty()) && (carriesFeatures || state == SSEResultState.CONFIG)) {
       // there is nothing to apply, so it mustn't count as the context's features arriving, nor be resumed from
-      log.debug("[featurehub-sdk] ignoring {} event with no data", type);
+      log.debug("[featurehub-sdk] ignoring {} event with no data", state);
 
       if (carriesFeatures) {
         lostEvent(connection);
@@ -302,7 +303,8 @@ public class StreamingConnectionTracker<S> {
     }
 
     try {
-      log.trace("[featurehub-sdk] decode packet {}:{}", type, data);
+      // an event's data is never logged: a damaged one can have a URL in any field (featurehub_edge.request_url.in_logs)
+      log.trace("[featurehub-sdk] decode {} event", state);
 
       if (state == SSEResultState.ACK) {
         // ignored whatever its data: Edge's heartbeat is an ack whose data is a JSON string, not an object
@@ -352,7 +354,7 @@ public class StreamingConnectionTracker<S> {
           () -> retryer.convertSSEState(state, data, repository, config.getEnvironmentId()))) {
         // the context changed after we checked the connection was current: this is the old context's
         // (transport.context_of_features)
-        log.trace("[featurehub-sdk] ignoring event {} for a context that has since changed", type);
+        log.trace("[featurehub-sdk] ignoring {} event for a context that has since changed", state);
         return true;
       }
 
@@ -379,7 +381,8 @@ public class StreamingConnectionTracker<S> {
     } catch (Exception e) {
       // those waiting keep waiting, as we still don't have the context's features (releasing them now would have them
       // evaluate another context's values). They are released when the features arrive or the connection goes.
-      log.error("[featurehub-sdk] failed to decode packet {}:{}", type, data, e);
+      // the decoder's error can quote the data, so only its kind is logged
+      log.error("[featurehub-sdk] failed to decode a {} event: {}", state, SafeLog.error(e));
 
       if (carriesFeatures) {
         lostEvent(connection);
@@ -395,7 +398,7 @@ public class StreamingConnectionTracker<S> {
     } catch (Error e) {
       // the client must drop the connection (and report it lost), otherwise it stays current for good, so we never
       // reconnect and those waiting are never released
-      log.error("[featurehub-sdk] failed to apply packet {}:{}", type, data, e);
+      log.error("[featurehub-sdk] failed to apply a {} event: {}", state, SafeLog.error(e));
       return false;
     }
 
@@ -442,7 +445,7 @@ public class StreamingConnectionTracker<S> {
     try {
       return repository.getJsonObjectMapper().readMapValue(data).containsKey("edge.stale");
     } catch (Exception e) {
-      log.trace("[featurehub-sdk] ignoring config event that is not a JSON object: {}", data);
+      log.trace("[featurehub-sdk] ignoring a config event that is not a JSON object");
       return false;
     }
   }
@@ -523,7 +526,7 @@ public class StreamingConnectionTracker<S> {
       } catch (RuntimeException e) {
         // e.g. the retryer's pool was shut down under it. No reconnect is coming, so a later poll or context change
         // may connect, and those waiting must still be released below.
-        log.error("[featurehub-sdk] failed to tell the retryer the connection was lost", e);
+        log.error("[featurehub-sdk] failed to tell the retryer the connection was lost: {}", SafeLog.error(e));
         retryPending = false;
       }
 
@@ -539,7 +542,7 @@ public class StreamingConnectionTracker<S> {
     if (warnShort) {
       log.warn("[featurehub-sdk] {} event streams in a row from {} ended within {}ms of being requested: something in " +
           "front of FeatureHub Edge (a cache or CDN) is ending them early. Edge's event streams must not be cached, " +
-          "they must be passed through.", SHORT_CONNECTIONS_WARNING, config.baseUrl(), shortConnectionMs.getAsLong());
+          "they must be passed through.", SHORT_CONNECTIONS_WARNING, SafeLog.url(config.baseUrl()), shortConnectionMs.getAsLong());
     }
 
     if (!reconnecting) {

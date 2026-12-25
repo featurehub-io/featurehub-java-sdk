@@ -77,7 +77,8 @@ public class FeatureSnapshot {
     try {
       data = mapper.readValue(json, Object.class);
     } catch (Exception e) {
-      throw new SnapshotFormatException("the snapshot is not JSON", e);
+      // the parser's error quotes what it was given, so it is not kept (featurehub_edge.request_url.in_logs)
+      throw new SnapshotFormatException("the snapshot is not JSON");
     }
 
     return decode(mapper, data);
@@ -122,7 +123,7 @@ public class FeatureSnapshot {
       final String text = mapper.writeValueAsString(features);
       states = mapper.readFeatureStates(text == null ? "[]" : text);
     } catch (Exception e) {
-      throw new SnapshotFormatException("the snapshot's features can't be read", e);
+      throw new SnapshotFormatException("the snapshot's features can't be read");
     }
 
     FeatureStateJson.restoreEmptyStrings((List<?>) features, states);
@@ -170,7 +171,7 @@ public class FeatureSnapshot {
     }
 
     if (FeatureValueType.fromValue(f.get("type").toString()) == null) {
-      throw new SnapshotFormatException("a feature in the snapshot has an unknown type " + f.get("type"));
+      throw new SnapshotFormatException("a feature in the snapshot has an unknown type");
     }
   }
 }
