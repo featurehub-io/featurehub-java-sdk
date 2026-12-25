@@ -1,56 +1,37 @@
 package io.featurehub.strategies.matchers;
 
 import io.featurehub.sse.model.FeatureRolloutStrategyAttribute;
-import java.time.OffsetDateTime;
-import java.time.format.DateTimeFormatter;
-import java.util.function.Supplier;
 
+import java.time.Instant;
+import java.util.List;
+import java.util.stream.Collectors;
+
+/**
+ * matchers.DATETIME of the rollout-strategies spec: the supplied date-time becomes
+ * "YYYY-MM-DDTHH:MM:SSZ" in UTC (fractional seconds dropped), as does each value that is an ISO-8601 date
+ * or date-time (other values are used as they are), and they are then compared as STRING compares.
+ */
 public class DateTimeArrayMatcher implements StrategyMatcher {
-  private OffsetDateTime supplied = null;
+  @Override
+  public boolean converts(String suppliedValue) {
+    return SuppliedDateTime.parse(suppliedValue) != null;
+  }
 
   @Override
   public boolean match(String suppliedValue, FeatureRolloutStrategyAttribute attr) {
-    DateTimeFormatter formatter = DateTimeFormatter.ISO_DATE_TIME;
+    String supplied = SuppliedDateTime.formatDateTime(SuppliedDateTime.parse(suppliedValue));
 
-    try {
-      Supplier<OffsetDateTime> suppliedDate = () -> {
-        if (supplied == null) {
-          supplied = OffsetDateTime.from(formatter.parse(suppliedValue));
-        }
-        return supplied;
-      };
-
-      switch (attr.getConditional()) {
-        case EQUALS: // all match makes no sense
-        case INCLUDES: // same as equals
-          return attr.getValues().stream()
-            .anyMatch(v -> suppliedDate.get().equals(OffsetDateTime.from(formatter.parse(v.toString()))));
-        case ENDS_WITH:
-          return attr.getValues().stream().anyMatch(v -> suppliedValue.endsWith(v.toString()));
-        case STARTS_WITH:
-          return attr.getValues().stream().anyMatch(v -> suppliedValue.startsWith(v.toString()));
-        case GREATER:
-          return attr.getValues().stream()
-            .anyMatch(v -> suppliedDate.get().compareTo(OffsetDateTime.from(formatter.parse(v.toString()))) > 0);
-        case GREATER_EQUALS:
-          return attr.getValues().stream()
-            .anyMatch(v -> suppliedDate.get().compareTo(OffsetDateTime.from(formatter.parse(v.toString()))) >= 0);
-        case LESS:
-          return attr.getValues().stream()
-            .anyMatch(v -> suppliedDate.get().compareTo(OffsetDateTime.from(formatter.parse(v.toString()))) < 0);
-        case LESS_EQUALS:
-          return attr.getValues().stream()
-            .anyMatch(v -> suppliedDate.get().compareTo(OffsetDateTime.from(formatter.parse(v.toString()))) <= 0);
-        case NOT_EQUALS:
-        case EXCLUDES: // same as not_equals
-          return attr.getValues().stream()
-            .noneMatch(v -> suppliedDate.get().equals(OffsetDateTime.from(formatter.parse(v.toString()))));
-        case REGEX:
-          return attr.getValues().stream().anyMatch(v -> suppliedValue.matches(v.toString()));
-      }
-    } catch (Exception ignored) {
+    if (supplied == null) {
+      return false;
     }
 
-    return false;
+    List<String> values = StringConditionals.values(attr.getValues()).stream()
+      .map(v -> {
+        Instant instant = SuppliedDateTime.parse(v);
+        return instant == null ? v : SuppliedDateTime.formatDateTime(instant);
+      })
+      .collect(Collectors.toList());
+
+    return StringConditionals.match(supplied, values, attr.getConditional());
   }
 }

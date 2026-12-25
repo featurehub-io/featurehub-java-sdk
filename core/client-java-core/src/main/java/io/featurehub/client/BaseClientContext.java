@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.usage.FeatureHubUsageValue;
 import io.featurehub.client.usage.UsageEvent;
 import java.math.BigDecimal;
@@ -125,8 +126,8 @@ class BaseClientContext implements InternalContext {
     final HashMap<String, List<String>> attrCopy = new HashMap<>(attributes);
     final String userKey = usageUserKey();
 
-    log.trace("recording usage for value {}, userKey: {}, attributes: {}",
-      value, userKey, attrCopy);
+    // the user's context and the value are not logged (featurehub_edge.request_url.in_logs)
+    log.trace("recording usage for {}", value.getFeatureState() == null ? "a feature" : SafeLog.key(value.getFeatureState().getKey()));
 
     repository.used(value, attrCopy, userKey);
   }
@@ -213,15 +214,24 @@ class BaseClientContext implements InternalContext {
   }
 
   @Override
+  /**
+   * rollout-strategies.yaml inputs.context.default_percentage_key: the session if there is one, else the user key; a
+   * list is its values joined with ",". Null if neither is set (or it is empty).
+   */
   public String defaultPercentageKey() {
-    if (attributes.containsKey(SESSION_KEY)) {
-      return attributes.get(SESSION_KEY).get(0);
-    }
-    if (attributes.containsKey(USER_KEY)) {
-      return attributes.get(USER_KEY).get(0);
+    List<String> key = attributes.get(SESSION_KEY);
+
+    if (key == null) {
+      key = attributes.get(USER_KEY);
     }
 
-    return null;
+    if (key == null) {
+      return null;
+    }
+
+    final String joined = key.stream().map(k -> k == null ? "" : k).collect(Collectors.joining(","));
+
+    return joined.isEmpty() ? null : joined;
   }
 
   @Override

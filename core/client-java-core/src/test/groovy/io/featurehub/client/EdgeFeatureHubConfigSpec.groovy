@@ -118,16 +118,13 @@ class EdgeFeatureHubConfigSpec extends Specification {
   def "i can pre-replace the repository and edge supplier and the context gets created as expected"() {
     given: "i have mocked the edge supplier"
       def mockRepo = Mock(InternalFeatureRepository)
-      def executor = Mock(ExecutorService)
       config.setRepository(mockRepo)
     when:
       def ctx  = config.init().get() as BaseClientContext
-    then:
+    then: "a client evaluated context starts the connection from the caller's thread, holding none of the repository's"
       ctx.edgeService == edgeClient
       ctx.repository == mockRepo
       1 * edgeClient.contextChange(null, '0') >> CompletableFuture.completedFuture(Readiness.Ready)
-      1 * mockRepo.getExecutor() >> executor
-      1 * executor.execute { Runnable r -> r.run() }
       0 * _
   }
 
@@ -368,6 +365,23 @@ class EdgeFeatureHubConfigSpec extends Specification {
       (ctx as ClientEvalFeatureContext).edgeService instanceof NoopEdgeService
   }
 
+  def "noop mode, with no host and key, takes any number of users: the one-user rule is for server-evaluated keys"() {
+    given:
+      def noop = new EdgeFeatureHubConfig()
+    when:
+      def ling = noop.newContext().userKey('ling').build().get(1, java.util.concurrent.TimeUnit.SECONDS)
+      def orm = noop.newContext().userKey('orm').build().get(1, java.util.concurrent.TimeUnit.SECONDS)
+      def anonymous = noop.newContext().build().get(1, java.util.concurrent.TimeUnit.SECONDS)
+    then:
+      noExceptionThrown()
+      !ling.is(orm)
+      ling.feature('kwong_pastry').flag == null
+      orm.feature('kwong_pastry').flag == null
+      anonymous.feature('kwong_pastry').flag == null
+    cleanup:
+      noop.close()
+  }
+
   def "noop mode does not require a ServiceLoader EdgeService on the classpath"() {
     given:
       def noop = new EdgeFeatureHubConfig()
@@ -438,5 +452,36 @@ class EdgeFeatureHubConfigSpec extends Specification {
       new EdgeFeatureHubConfig("http://localhost", [])
     then:
       thrown(RuntimeException)
+  }
+
+  def "an empty edge url or api key counts as not given"() {
+    when:
+      new EdgeFeatureHubConfig(url, keys)
+    then:
+      thrown(FeatureHubValidationException)
+    where:
+      url                | keys
+      ''                 | ['ling/orm*1']
+      '  '               | ['ling/orm*1']
+      null               | ['ling/orm*1']
+      'http://localhost' | ['']
+      'http://localhost' | [' ']
+      'http://localhost' | ['ling/orm*1', '']
+  }
+
+  def "the environment id comes from the api key #apiKey, or is the placeholder"() {
+    expect:
+      new EdgeFeatureHubConfig('http://localhost', apiKey).environmentId == UUID.fromString(id)
+    where:
+      apiKey                                                  | id
+      'default/8f1b1f4e-1111-4222-8333-0123456789ab/key*ling' | '8f1b1f4e-1111-4222-8333-0123456789ab'
+      '8f1b1f4e-1111-4222-8333-0123456789ab/key'              | '8f1b1f4e-1111-4222-8333-0123456789ab'
+      'nonsense'                                              | '3ea0f571-c153-48bf-9543-df76c6f9ca50'
+      'default/kwong/key'                                     | '3ea0f571-c153-48bf-9543-df76c6f9ca50'
+  }
+
+  def "a config with no api key has the placeholder environment id"() {
+    expect:
+      new EdgeFeatureHubConfig().environmentId == EdgeFeatureHubConfig.NO_API_KEY_ENVIRONMENT_ID
   }
 }

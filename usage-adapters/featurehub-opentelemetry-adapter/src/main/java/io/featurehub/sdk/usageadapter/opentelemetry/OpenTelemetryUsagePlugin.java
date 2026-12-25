@@ -44,7 +44,8 @@ public class OpenTelemetryUsagePlugin extends UsagePlugin {
 
       final Map<String, ?> usageAttributes = event.toMap();
 
-      log.trace("opentelemetry - logging {} with attributes {}", name, usageAttributes);
+      // the user's context is not logged (featurehub-protocol.yaml featurehub_edge.request_url.in_logs)
+      log.trace("opentelemetry - logging {}", name);
 
       if (!usageAttributes.isEmpty()) {
         final AttributesBuilder builder = Attributes.builder();

@@ -9,11 +9,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 @Provider
-public class LocalExceptionMapper implements ExceptionMapper<Exception> {
+public class LocalExceptionMapper implements ExceptionMapper<Throwable> {
   private static final Logger log = LoggerFactory.getLogger(LocalExceptionMapper.class);
 
   @Override
-  public Response toResponse(Exception exception) {
+  public Response toResponse(Throwable exception) {
     if (exception instanceof WebApplicationException) {
       Response response = ((WebApplicationException) exception).getResponse();
 

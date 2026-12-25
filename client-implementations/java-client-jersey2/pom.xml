@@ -100,6 +100,14 @@
       <version>${jersey.version}</version>
       <scope>test</scope>
     </dependency>
+
+    <!-- lets Spock mock Jersey's SSE classes, which have no usable constructor -->
+    <dependency>
+      <groupId>org.objenesis</groupId>
+      <artifactId>objenesis</artifactId>
+      <version>3.3</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
@@ -126,10 +134,11 @@
               <output>${project.basedir}/target/generated-sources/api</output>
               <apiPackage>io.featurehub.sse.api</apiPackage>
               <modelPackage>io.featurehub.sse.model</modelPackage>
-              <inputSpec>https://api.dev.featurehub.io/edge/1.1.5.yaml</inputSpec>
+              <inputSpec>https://api.dev.featurehub.io/edge/1.1.10.yaml</inputSpec>
               <generatorName>jersey3-api</generatorName>
               <generateApis>true</generateApis>
-              <generateModels>true</generateModels>
+              <!-- they are in java-client-api -->
+              <generateModels>false</generateModels>
 
               <additionalProperties>
                 <additionalProperty>jersey2</additionalProperty>

@@ -35,6 +35,11 @@ import java.net.UnknownHostException;
  * Slightly modified by omidzk to have zero dependency to any frameworks other than the JRE.
  * Slightly modified by rvowles to remove unnecessary code for our use case.
  */
+/**
+ * @deprecated no longer used by the matchers, which follow the rollout-strategies spec ({@link Ip4Block}).
+ * It looks names up in DNS.
+ */
+@Deprecated
 public class CIDRMatch {
 
   public static InetAddress suppliedAddress(String address) throws UnknownHostException {
@@ -52,7 +57,7 @@ public class CIDRMatch {
     int nMaskBits;
     InetAddress requiredAddress;
 
-    if (ipAddress.indexOf('/') >= 0) {
+    if (ipAddress.indexOf('/') > 0) {
       String[] addressAndMask = ipAddress.split("/");
       ipAddress = addressAndMask[0];
       nMaskBits = Integer.parseInt(addressAndMask[1]);
@@ -64,35 +69,35 @@ public class CIDRMatch {
     try {
       requiredAddress = InetAddress.getByName(ipAddress);
 
-      if (requiredAddress.getAddress().length * 8 < nMaskBits) {
-        return false;
-      }
+      if (requiredAddress.getAddress().length * 8 >= nMaskBits) {
 
-      if (!requiredAddress.getClass().equals(remoteAddress.getClass())) {
-        return false;
-      }
 
-      if (nMaskBits < 0) {
-        return remoteAddress.equals(requiredAddress);
-      }
-
-      byte[] remAddr = remoteAddress.getAddress();
-      byte[] reqAddr = requiredAddress.getAddress();
-
-      int nMaskFullBytes = nMaskBits / 8;
-      byte finalByte = (byte) (0xFF00 >> (nMaskBits & 0x07));
-
-      for (int i = 0; i < nMaskFullBytes; i++) {
-        if (remAddr[i] != reqAddr[i]) {
+        if (!requiredAddress.getClass().equals(remoteAddress.getClass())) {
           return false;
         }
-      }
 
-      if (finalByte != 0) {
-        return (remAddr[nMaskFullBytes] & finalByte) == (reqAddr[nMaskFullBytes] & finalByte);
-      }
+        if (nMaskBits < 0) {
+          return remoteAddress.equals(requiredAddress);
+        }
 
-      return true;
+        byte[] remAddr = remoteAddress.getAddress();
+        byte[] reqAddr = requiredAddress.getAddress();
+
+        int nMaskFullBytes = nMaskBits / 8;
+        byte finalByte = (byte) (0xFF00 >> (nMaskBits & 0x07));
+
+        for (int i = 0; i < nMaskFullBytes; i++) {
+          if (remAddr[i] != reqAddr[i]) {
+            return false;
+          }
+        }
+
+        if (finalByte != 0) {
+          return (remAddr[nMaskFullBytes] & finalByte) == (reqAddr[nMaskFullBytes] & finalByte);
+        }
+
+        return true;
+      }
     } catch (Exception ignored) {
     }
 

@@ -2,9 +2,10 @@ package io.featurehub.sdk.yaml;
 
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
+import io.featurehub.client.utils.JsonText;
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.FeatureState;
 import io.featurehub.sse.model.FeatureValueType;
-import java.io.File;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -23,10 +24,12 @@ import org.slf4j.LoggerFactory;
  * and pushes the entries as {@link FeatureState} objects directly into the repository via
  * {@link InternalFeatureRepository#updateFeatures(List, String)} with source {@code "local-yaml-store"}.
  *
- * <p>The file is read exactly once at construction time. No watching is performed.
+ * <p>The file is read exactly once at construction time (feature-store.yaml yaml.store). No watching is performed:
+ * pair it with a {@link LocalYamlValueInterceptor} reading the same file, which supplies the values and picks up
+ * edits. FeatureHub's features replace the store's when they arrive (the store's are version 0).
  *
- * <p>Each feature's {@code id} is a deterministic UUID derived from a SHA-1 hash of the feature key,
- * and all features share the same {@code environmentId} UUID created when this instance is constructed.
+ * <p>Each feature's {@code id} is a UUID made from the SHA-256 of its key, so it begins with the 8 hex digits the
+ * other FeatureHub SDKs use as its id (they don't require a UUID), and its {@code environmentId} is the config's.
  */
 public class LocalYamlFeatureStore {
   private static final Logger log = LoggerFactory.getLogger(LocalYamlFeatureStore.class);
@@ -44,12 +47,7 @@ public class LocalYamlFeatureStore {
       return;
     }
 
-    String resolved = filename != null
-        ? filename
-        : io.featurehub.client.FeatureHubConfig.getConfig(LocalYamlValueInterceptor.ENV_VAR,
-            LocalYamlValueInterceptor.DEFAULT_FILE);
-
-    Map<String, Object> flagValues = YamlLoader.readFlagValues(new File(resolved), log);
+    Map<String, Object> flagValues = YamlLoader.readFlagValues(YamlLoader.resolve(filename), log);
 
     if (flagValues.isEmpty()) {
       return;
@@ -65,7 +63,7 @@ public class LocalYamlFeatureStore {
       features.add(new FeatureState()
           .id(keyToId(key))
           .key(key)
-          .version(1L)
+          .version(0L)
           .environmentId(environmentId)
           .type(type)
           .value(value)
@@ -107,30 +105,42 @@ public class LocalYamlFeatureStore {
         if (value instanceof Boolean) return value;
         return Boolean.parseBoolean(value.toString());
       case NUMBER:
-        return new BigDecimal(value.toString());
+        try {
+          return new BigDecimal(value.toString());
+        } catch (NumberFormatException e) {
+          log.warn("the value of {} is not a number a feature can have, so it has no value", SafeLog.key(key));
+          return null;
+        }
       case STRING:
         return value == null ? null : value.toString();
       case JSON:
-        return repository.getJsonObjectMapper().writeValueAsString(value);
+        try {
+          return JsonText.write(repository.getJsonObjectMapper(), value);
+        } catch (Exception e) {
+          log.warn("Unable to turn the value of {} into JSON: {}", SafeLog.key(key), SafeLog.error(e));
+          return null;
+        }
       default:
-        log.warn("Unhandled FeatureValueType {} for key '{}'", type, key);
+        log.warn("Unhandled FeatureValueType {} for key {}", type, SafeLog.key(key));
         return null;
     }
   }
 
   /**
-   * Returns a deterministic UUID for a feature key by taking the first 16 bytes of its SHA-1 hash.
+   * The id of a feature from the file (feature-store.yaml yaml.store.feature_per_entry.id): the other SDKs use the
+   * first 8 hex digits of SHA-256(UTF-8 key), lowercase. Ids are UUIDs here, so it is the UUID of the first 16 bytes
+   * of that hash, which begins with those 8 digits.
    */
   static UUID keyToId(String key) {
     try {
-      MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-      byte[] hash = sha1.digest(key.getBytes(StandardCharsets.UTF_8));
+      MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+      byte[] hash = sha256.digest(key.getBytes(StandardCharsets.UTF_8));
       long msb = 0, lsb = 0;
       for (int i = 0; i < 8; i++) msb = (msb << 8) | (hash[i] & 0xFF);
       for (int i = 8; i < 16; i++) lsb = (lsb << 8) | (hash[i] & 0xFF);
       return new UUID(msb, lsb);
     } catch (NoSuchAlgorithmException e) {
-      throw new RuntimeException("SHA-1 not available", e);
+      throw new RuntimeException("SHA-256 not available", e);
     }
   }
 }

@@ -1,5 +1,7 @@
 package io.featurehub.client;
 
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Future;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -47,7 +49,30 @@ public interface EdgeService {
    */
   long currentInterval();
 
+  /**
+   * @return the current polling interval in milliseconds, which FeatureHub may change (its pollInterval). 0 for
+   * streaming, and for polling once.
+   */
+  default long currentIntervalMs() {
+    return currentInterval() * 1000;
+  }
+
   default boolean needsContextChange(String newHeader, String contextSha) {
     return false;
+  }
+
+  /**
+   * The context has changed, but a request is in flight, and only one is made at a time, so
+   * {@link #contextChange(String, String)} will be called for it once that has finished. The answer in flight is for
+   * the old context, so must be ignored. A polling client should record the context here, without making a request.
+   */
+  default void contextChanging(@Nullable String newHeader, String contextSha) {
+  }
+
+  /**
+   * The attributes of the context about to be given to {@link #contextChange(String, String)}, whose header can't
+   * tell a value holding a "," from two values. Only a client that sends the attributes themselves needs them.
+   */
+  default void contextAttributes(@NotNull Map<String, List<String>> attributes) {
   }
 }

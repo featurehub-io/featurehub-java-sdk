@@ -68,6 +68,62 @@ String apiKey = "71ed3c04-122b-4312-9ea8-06b2b8d6ceac/fsTmCrcZZoGyl56kPHxfKAkbHr
 FeatureHubConfig fhConfig = new EdgeFeatureHubConfig(edgeUrl, apiKey);
 ----
 
+A query string on the edge URL (`http://localhost:8085?region=eu`) is kept, and sent before the SDK's own
+parameters. Headers you need on every request to Edge (a gateway key, tracing) can be added with
+`fhConfig.header("X-Gateway-Key", "abc123")`; they never replace the SDK's own headers.
+
+=== Configuring from environment variables
+
+`EdgeFeatureHubConfig.fromEnvironment()` builds the config from the same environment variables every server-side
+FeatureHub SDK reads:
+
+[cols="2,3"]
+|===
+|Variable |Meaning
+
+|`FEATUREHUB_EDGE_URL`
+|The FeatureHub Edge URL (required).
+
+|`FEATUREHUB_CLIENT_API_KEY`
+|The API key; a client evaluated key is normal for a server. If it is not set, `FEATUREHUB_SERVER_API_KEY` is used.
+
+|`FEATUREHUB_CONNECT_TYPE`
+|`streaming`, `active` or `passive`. The polling modes need an interval.
+
+|`FEATUREHUB_CONNECT_INTERVAL`
+|The poll interval. On its own it chooses active polling.
+
+|`FEATUREHUB_POLLING_REQ_TIMEOUT`
+|How long a poll may take to answer (default 150s).
+
+|`FEATUREHUB_SSE_CONNECT_TIMEOUT`
+|How long connecting a stream may take (default 5s).
+
+|`FEATUREHUB_SSE_READ_TIMEOUT`
+|How long a stream may be quiet before it is reconnected (default 6 minutes). Edge may keep a stream quiet for up
+to 5 minutes before it says `bye`, so a value of 5 minutes or less is warned about.
+
+|`FEATUREHUB_SSE_INITIAL_RETRY_DELAY`
+|The wait before the first reconnect after a failed stream (by default the connect timeout). After a 5xx it is 3 times
+this, so an Edge that is failing is not hammered.
+
+|`FEATUREHUB_SSE_MAX_RETRY_DELAY`
+|The longest wait between reconnects (default 30s).
+
+|`FEATUREHUB_SSE_BACKOFF_MULTIPLIER`
+|How much each wait grows (a number of at least 1; by default a random amount between 1 and 2).
+|===
+
+Durations are a number and a unit: `500ms`, `30s`, `5m`, `1h` (or `0`). A value that can't be read is a
+`FeatureHubValidationException` for the URL, key, mode and interval, and a warning (the default is used) for the
+timeouts and retry settings.
+
+[source,java]
+----
+FeatureHubConfig fhConfig = EdgeFeatureHubConfig.fromEnvironment();
+fhConfig.init();
+----
+
 == Choosing your client type
 
 There are 3 ways to request for feature updates via this SDK:
@@ -80,9 +136,39 @@ and reconnect again, ensuring it has received all feature updates in the meantim
 
 - *Active REST* - This is where the client will make a request for updated state every X seconds regardless if anyone is using it. You specify this in code by choosing `fhConfig.restActive().init()`.
 
-If you are using *Server Evaluated* keys, you do not want to call `init()`. You need to create your first
-`ClientContext` (see below) and call `build()` - which will trigger a connection, passing all the requisite
-data to the FeatureHub server for evaluation.
+A mode chosen in code wins. Otherwise `FEATUREHUB_CONNECT_TYPE` (with `FEATUREHUB_CONNECT_INTERVAL`) chooses one,
+then `FEATUREHUB_CONNECT_INTERVAL` alone chooses active polling, and with neither the SDK streams, for client and
+server evaluated keys alike.
+
+A poll interval (`restActive(Duration.ofSeconds(60))`, or `FEATUREHUB_CONNECT_INTERVAL`) must be 0 or at least 5
+seconds; without one it is 180 seconds (your own server's features URL has no default, see
+<<_serving_features_to_your_own_clients>>). An interval of 0 polls once and never again, which suits short-lived
+processes. FeatureHub may ask for a longer interval in its answer, which the SDK then uses.
+
+If FeatureHub tells the SDK the environment is no longer served (a stale environment), it keeps the features it has
+and stops asking for more: see <<Readiness>>.
+
+With *Client Evaluated* keys and streaming, `init()` (and building any `ClientContext`) starts the connection but does
+not wait for features to arrive, as every context is evaluated locally against the same repository. Use `waitForReady()`, a
+readiness listener or `getReadiness()` if you need to know when features have arrived.
+
+If you are using *Server Evaluated* keys, you do not want to call `init()`. Create your first `ClientContext` (see
+below), set all of the user's attributes, then call `build()`: it makes the connection, and its first request already
+has the user's context, so it is the only one. `init()` is for client evaluated keys, or for when there is no user
+yet: it connects with no context, and the user key you set afterwards is then the user's.
+
+[source,java]
+----
+FeatureHubConfig fhConfig = new EdgeFeatureHubConfig(edgeUrl, serverEvalApiKey).streaming();
+ClientContext context = fhConfig.newContext()
+  .userKey("user-123")
+  .country(StrategyAttributeCountryName.NewZealand)
+  .build().get();
+----
+
+A server evaluated key is for one user: one `FeatureHubConfig` and one context, never more. A server that handles
+requests for many users must use a client evaluated key, with a context for each. If another user signs in, close
+the config and create a new one rather than changing the context to the new user.
 
 == Examples
 
@@ -94,7 +180,8 @@ Its always good to look at examples on how to do what you want. We have examples
 - *Jersey 3* (`examples/todo-java-jersey3`) - same as Jersey 2 but with Jakarta REST
 - *Batch* (`examples/batch`) - batch processing / short-lived process pattern
 - *Migration check* (`examples/migration-check`) - dynamically swaps REST then SSE at runtime
-- *Cucumber BDD* (`examples/todo-cuke-java`) - integration testing with FeatureHub's test API
+- *Todo server tests* (`examples/todo-server-tests`) - the end to end tests every FeatureHub SDK's todo server is
+  checked with, using the Test API to change features
 
 == How FeatureHub's Java SDK works
 
@@ -115,14 +202,16 @@ comes to the Java app and it makes decisions there. This is most ideally for any
 will ever be more than one instance of a ClientContext - like a web server for instance.
 
 If you use a server evaluated key, all those attributes get sent to the server and it evaluates the feature values
-and returns them to you.
+and returns them to you. The config then holds the features of that one context, so a server evaluated key is for a
+single user (a mobile app, a desktop app or a batch process): one `FeatureHubConfig`, one context, never more than
+one user. When another user signs in, close the config and create a new one.
 
 If you have confidential information in your features and your client is not confidential, you should use a
 server evaluated key, otherwise you should generally use a client evaluated key.
 
 === Readiness
 
-The `Readiness` enum has three states:
+The `Readiness` enum has four states:
 
 [cols="1,3"]
 |===
@@ -133,16 +222,35 @@ The `Readiness` enum has three states:
 return default values.
 
 |`Ready`
-|The SDK has received at least one full feature set and is ready for use. It stays `Ready` even if the
-connection is subsequently lost.
+|The SDK has received at least one full feature set and is ready for use. It stays `Ready` while it reconnects
+after losing the connection.
+
+|`Stale`
+|The SDK holds features and keeps evaluating them, but they may not be current: a server evaluated context is
+changing, or the connection stopped for good after features arrived (the key was rejected, or the environment is
+no longer served).
 
 |`Failed`
-|A terminal failure has occurred (e.g. invalid API key, authentication error). The SDK will stop retrying.
-This requires operator intervention (fix the key or server configuration) and a restart.
+|The connection stopped for good before any features arrived (e.g. an invalid API key). The SDK will stop
+retrying. This requires operator intervention (fix the key or server configuration) and a restart.
 |===
 
-Once your SDK has the list of features it will go into `Ready`, and won't drop back out again even if it loses
-the connection or ability to talk to your server.
+Once your SDK has the list of features it goes into `Ready`. It only ever becomes `Failed` from `NotReady`: if the
+connection stops for good after features have arrived, it becomes `Stale` and keeps serving them.
+
+To tell the two reasons for stopping apart, listen for connection events. Each is sent once, a listener added
+later is told about any that already happened, and they come after the readiness change:
+
+[source,java]
+----
+fhConfig.addConnectionEventListener(event -> {
+  if (event == ConnectionEvent.ConnectionFailed) {
+    log.error("FeatureHub rejected the connection, the features will not change");
+  } else if (event == ConnectionEvent.EnvironmentStale) {
+    log.warn("FeatureHub no longer serves this environment, the features will not change");
+  }
+});
+----
 
 We recommend adding FeatureHub to your heartbeat or liveness check:
 
@@ -151,7 +259,9 @@ We recommend adding FeatureHub to your heartbeat or liveness check:
 ----
 @RequestMapping("/liveness")
 public String liveness() {
-  if (featureHubConfig.iReady()) {
+  Readiness readiness = featureHubConfig.getReadiness();
+  // Stale still has the features, which keep being evaluated
+  if (readiness == Readiness.Ready || readiness == Readiness.Stale) {
     return "yes";
   }
   log.warn("FeatureHub connection not yet available, reporting not live.");
@@ -160,7 +270,10 @@ public String liveness() {
 ----
 
 This will prevent most services like Application Load Balancers or Kubernetes from routing traffic to your
-server before it has connected to the feature service and is ready.
+server before it has its features. Accept `Stale` as well as `Ready`: if FeatureHub stops serving the environment, or
+the connection fails for good, readiness stays `Stale`, and a check that only accepts `Ready` would have your server
+restarted and lose the features it has. `waitForReady()` succeeds then too, and returns false at once if the connection
+failed before any features arrived.
 
 ==== Listening for readiness changes
 
@@ -174,6 +287,8 @@ RepositoryEventHandler sub = fhConfig.addReadinessListener(readiness -> {
     log.info("FeatureHub is ready");
   } else if (readiness == Readiness.Failed) {
     log.error("FeatureHub entered a terminal failure state");
+  } else if (readiness == Readiness.Stale) {
+    log.warn("FeatureHub features may not be current");
   }
 });
 
@@ -189,6 +304,9 @@ The returned `RepositoryEventHandler.cancel()` removes the listener to prevent m
 The next thing you would normally do is to ensure that the `ClientContext` is ready and set up for downstream
 systems to get a hold of and use. In Java this is normally done by using a `filter` and providing some
 kind of _request level scope_ - a Request Level injectable object.
+
+This needs a client evaluated key: each request gets its own context, evaluated locally. A server evaluated key
+holds one user's features, so it can't serve many users' requests.
 
 In our examples, we simply put the Authorization header into the UserKey of the context, allowing you to just pass the
 name of the user to keep it simple. You can see each platform's example to see how this is done in
@@ -231,6 +349,9 @@ These examples show us how we can wire the FeatureHub functionality into our sys
 **Server side evaluation**
 
 In the server side evaluation (e.g. an Android Mobile app or a Batch application), the context is created once as you evaluate one user per client. This is intended for use as a single client per FeatureHubConfig - so one FeatureHubConfig, one FeatureHubRepository and one ClientContext. All attributes are sent to the server for evaluation.
+
+A server evaluated key must never be used for more than one user. That user's own attributes may change, but if a
+different user signs in, close the `FeatureHubConfig` and create a new one for them.
 
 You should not use Server Sent Events for Mobile as they attempt to keep the radio on and will drain battery. For Mobile we recommend `restPassive()` as the mode chosen for this reason. It will only poll if the poll
 timeout has occurred and a user is evaluating a feature.
@@ -337,7 +458,7 @@ key does not exist in this environment — log a warning and check the key name.
 
 ==== Reacting to feature changes with `FeatureListener`
 
-Register a `FeatureListener` on any `FeatureState` to be notified when its value changes:
+Register a `FeatureListener` on any `FeatureState` to be notified when its value or its lock changes:
 
 [source,java]
 ----
@@ -347,9 +468,9 @@ ctx.feature("SUBMIT_BUTTON_COLOR").addListener(featureState -> {
 });
 ----
 
-NOTE: Do *not* add a listener to a `ClientContext`-scoped `FeatureState` in server-evaluated mode when many
-contexts are created per request — each context holds its listener list and this will cause a memory leak.
-In server-evaluated mode, register the listener on the repository-level feature instead:
+NOTE: Do *not* add a listener to a `ClientContext`-scoped `FeatureState` when a context is created for each
+request (with a client evaluated key) — each context holds its listener list and this will cause a memory leak.
+Register the listener on the repository-level feature instead:
 `fhConfig.getRepository().feature("KEY").addListener(...)`.
 
 For repository-wide change notifications, `FeatureRepository` exposes two streams, both returning a
@@ -383,6 +504,10 @@ strategies in the future releases as this scales better when you have 10000+ con
 There are several preset strategies rules we track specifically: `user key`, `country`, `device` and `platform`. However, if those do not satisfy your requirements you also have an ability to attach a custom rule. Custom rules can be created as following types: `string`, `number`, `boolean`, `date`, `date-time`, `semantic-version`, `ip-address`
 
 FeatureHub SDK will match your users according to those rules, so you need to provide attributes to match on in the SDK:
+
+NOTE: A `regex` rule is a JavaScript regular expression, which the SDK translates for Java. One difference remains:
+JavaScript reads a character outside the Basic Multilingual Plane (an emoji, say) as two characters, and Java as one.
+So `^.$` matches a single emoji in Java but not in JavaScript, and `^..$` the other way round.
 
 **Sending preset attributes:**
 
@@ -434,6 +559,22 @@ fhClient.userKey("ideally-unique-id")
 
 If you are using *Server Evaluated API Keys* then you should always run `.build()` which will execute a background
 poll. If you wish to ensure the next line of code has the updated statuses, wait for the future to complete with `.get()`
+
+The future completes once the new context's features have arrived, or after 10 seconds, whichever comes first;
+features that arrive after that are still used. When polling, it also completes when the request fails. When
+streaming, it waits through reconnections. If you change the context again before it completes, it waits for the
+newest context's features. Closing the config completes it at once. Until the features arrive, readiness is `Stale`
+and a feature gives the value it had before the change. If the request fails, it stays that way.
+
+Changing the context changes the attributes of the one user the key is for (see <<How FeatureHub's Java SDK works>>):
+it is not a way to switch from one user to another. A context with another user key, or one that signs the user in
+or out (sets a user key when the first context had none, or removes it), is refused: its future fails with an
+`AnotherUserException`, no request is made, and the context goes back to what it was. So set the user key before
+the first `build()`. A context built with no attributes at all is an anonymous user's.
+
+Until the changed context's features arrive, a single feature update or delete from FeatureHub is not applied, and the
+features from before the change are still served: the new context's full set replaces them all, whatever their
+versions.
 
 .Server Evaluated API Key - ensuring the repository is updated
 [source,java]
@@ -513,20 +654,24 @@ List<String> langs = fhClient.getAttrs("languages", "english"); // default wrapp
 
 == Controlling connectivity and retries
 
-New in this version is also considerable control over server connection connectivity. The values can be
-set using environment variables or system properties.
+The streaming and polling settings are best set with the environment variables in
+<<Configuring from environment variables>>. The older settings, as system properties or environment variables, are
+still read when those are not set:
 
 - `featurehub.edge.server-connect-timeout-ms` - defaults to 5000
-- `featurehub.edge.server-sse-read-timeout-ms` - defaults to 1800000 - 3m (180 seconds), should be higher if the server is configured for longer by default
-- `featurehub.edge.server-rest-read-timeout-ms` - defaults to 150000 - 15s - should be very fast for a REST request as its a connect, read and disconnect process
-- `featurehub.edge.server-disconnect-retry-ms` - defaults to 0 - immediately try and reconnect if disconnected
-- `featurehub.edge.server-by-reconnect-ms` - defaults to 0 - if the SSE server disconnects using a "bye", how long to wait before reconnecting
+- `featurehub.edge.server-sse-read-timeout-ms` - defaults to 360000 (6 minutes)
+- `featurehub.edge.server-rest-read-timeout-ms` - defaults to 150000
+- `featurehub.edge.server-disconnect-retry-ms` - defaults to 0
+- `featurehub.edge.server-by-reconnect-ms` - defaults to 0 - if the server says `bye`, how long to wait before reconnecting (on top of the bye backoff below)
+- `featurehub.edge.bye-backoff-ms` - defaults to 300 - after a `bye` or a disconnect, how long the SSE client always waits before reconnecting (at least 100ms)
 - `featurehub.edge.backoff-multiplier` - defaults to 10
 - `featurehub.edge.maximum-backoff-ms` - defaults to 30000
 
-This will not be affected by API keys not existing, that will stop connectivity completely. Also, if you are using
-the SaaS version and you have exceeded your maximum connects that you have specified, it will also stop after
-the first success.
+Every 4xx from Edge (429 included) means the key is rejected, and the SDK stops for good; 5xx and network errors
+are retried. A stream that ends within 10 seconds of being asked for counts as a failure however much it sent, so a
+proxy that closes streams straight away can't have the SDK reconnect in a tight loop; after three in a row it logs a
+warning. A stream must also be `text/event-stream`, or have no content type: an HTML page from a gateway, say, is a
+failure to retry.
 
 === EdgeConnectionState
 
@@ -539,32 +684,40 @@ a custom `EdgeService` or diagnosing connectivity problems from logs:
 
 |`SUCCESS`
 |SSE + REST
-|Connection established and data received.
+|A stream stayed open longer than the short-connection threshold (10 seconds) and sent something, so the backoff
+starts again.
 
 |`SERVER_SAID_BYE`
 |SSE only
-|Normal server-initiated disconnect after the configured timeout. The SDK reconnects after a short delay.
+|Normal server-initiated disconnect, after the threshold. The SDK reconnects after a short delay.
 
 |`SERVER_WAS_DISCONNECTED`
-|SSE + REST
-|Disconnected before a "bye" was received. The SDK backs off and retries.
+|Deprecated
+|The supplied clients no longer report it: a stream that is lost without a `bye` is a `CONNECTION_FAILURE`.
 
 |`SERVER_READ_TIMEOUT`
-|SSE + REST
-|Timed out waiting for data. Retryable with backoff.
+|Deprecated
+|The supplied clients no longer report it: a read timeout is a `CONNECTION_FAILURE`.
 
 |`CONNECTION_FAILURE`
 |SSE + REST
-|Low-level failure (e.g. unknown host, refused connection). Retried with exponential backoff.
+|Any failure that may go away (e.g. unknown host, refused connection, a stream that was short or lost without
+a `bye`). Retried with exponential backoff. The repository's readiness is left as it is, so it stays `NotReady`
+until features arrive rather than becoming `Failed`.
+
+|`SERVER_ERROR`
+|SSE only
+|Edge answered with a 5xx (or a 1xx or 3xx). As for `CONNECTION_FAILURE`, but the wait is 3 times as long
+(`withServerErrorRetryDelayMs` on the `EdgeRetryer` builder changes it).
 
 |`API_KEY_NOT_FOUND`
 |SSE + REST
-|Terminal — the API key is not recognised by the server. The repository transitions to `Failed` and
-the SDK stops retrying.
+|Terminal: Edge answered with a 4xx, or sent a `failure` event. The repository becomes `Failed` if no features had
+arrived (otherwise `Stale`), and the SDK stops retrying.
 
 |`FAILURE`
 |SSE + REST
-|Terminal failure (e.g. 401/403 from Edge). The SDK stops retrying.
+|Terminal, as for `API_KEY_NOT_FOUND`.
 |===
 
 == Feature Interceptors
@@ -888,13 +1041,15 @@ flagValues:
 ----
 
 The default file name is `featurehub-features.yaml` in the working directory. Override with the
-`FEATUREHUB_LOCAL_YAML` env var or system property, or pass a filename explicitly.
+`FEATUREHUB_LOCAL_YAML` env var or system property, or pass a filename explicitly. A file that is missing, can't be
+read or has no `flagValues` map gives no values (it is logged). A whole-number float (`1.0`) is read as a whole
+number.
 
 === `LocalYamlValueInterceptor` — live override without a server
 
 Implements `ExtendedFeatureValueInterceptor`. On construction it reads the YAML file, registers
 itself with the `FeatureHubConfig`, and optionally watches the file for changes — reloading
-automatically when the file is saved.
+automatically when the file is saved (it checks every 500ms).
 
 [source,java]
 ----
@@ -905,7 +1060,8 @@ new LocalYamlValueInterceptor(fhConfig);
 new LocalYamlValueInterceptor(fhConfig, "/etc/myapp/features.yaml", true);
 ----
 
-Values override whatever the server sends.  Locked features are never overridden.
+Values override whatever the server sends, locked features included, converted to the feature's type. An
+interceptor never creates a feature: a key in the file that has no feature is not found.
 
 === `LocalYamlFeatureStore` — offline/test feature population
 
@@ -923,7 +1079,12 @@ new LocalYamlFeatureStore(fhConfig, "src/test/resources/test-features.yaml");
 ----
 
 The file is read exactly once at construction; no change watching is performed. Each feature gets a
-deterministic UUID derived from its key name, and all share the same environment UUID from the config.
+deterministic id from its key name, version 0, and the environment id from the config. As they are version 0,
+features from FeatureHub replace them when they arrive, and a full set from FeatureHub removes the ones it doesn't
+have.
+
+The store and the interceptor are made to be used together: the store creates the features, the interceptor
+supplies their values and picks up edits.
 
 NOTE: `LocalYamlFeatureStore` seeds the repository (as if features arrived from the server), while
 `LocalYamlValueInterceptor` intercepts evaluations at read time. Use the store when you need the
@@ -940,17 +1101,28 @@ connection.
 
 On construction `RedisSessionStore`:
 
-1. Reads any features already stored in Redis and pushes them into the repository (so the SDK
-   reaches `Ready` immediately even before the Edge connection succeeds).
-2. Registers a `RawUpdateFeatureListener` that writes every subsequent Edge update back to Redis.
+1. Registers a `RawUpdateFeatureListener` that writes FeatureHub's updates to Redis (not those
+   of another store, such as a local YAML file). It does this first, so features FeatureHub sends
+   while Redis is being read are not missed.
+   What it writes is merged with what other instances wrote (the newer version of each feature
+   wins), and removals reach Redis too: a deleted feature, or one FeatureHub's full set no longer
+   has, is removed. A single feature is never written on its own as the whole set, and a write
+   that fails is tried again.
+2. Reads any features already stored in Redis and pushes them into the repository (so the SDK
+   reaches `Ready` immediately even before the Edge connection succeeds), unless FeatureHub's
+   features arrived first.
 3. Starts a background scheduler that polls a SHA-256 fingerprint key in Redis; when the SHA
    changes (meaning another instance wrote new features) the full feature list is re-loaded,
    keeping all instances in sync.
 
+It can't be used with a server evaluated key, whose features belong to one context, nor with a config
+that has no API key, such as one for your own server's features URL: it logs an error and does nothing (`isConnected()` is false).
+
 Redis key layout:
 ----
 <prefix>_<environmentId>       — JSON array of FeatureState objects
-<prefix>_<environmentId>_sha   — SHA-256 fingerprint of sorted "id:version" pairs
+<prefix>_<environmentId>_sha   — SHA-256 of the "id:version" pairs sorted by id, joined with "|"
+                                 (the same in every FeatureHub SDK, so they can share Redis)
 ----
 
 === Setup
@@ -970,7 +1142,7 @@ new RedisSessionStore(unifiedJedis, fhConfig);
 ----
 RedisSessionStoreOptions options = RedisSessionStoreOptions.builder()
     .prefix("myapp")            // default: "featurehub"
-    .refreshTimeoutSeconds(60)  // how often to poll for SHA changes, default: 300
+    .refreshTimeoutSeconds(60)  // how often to poll for SHA changes, default: 300 (5 when read-only)
     .retryUpdateCount(5)        // write-contention retries, default: 10
     .backoffTimeoutMs(200)      // sleep between retries, default: 500
     .build();
@@ -978,19 +1150,117 @@ RedisSessionStoreOptions options = RedisSessionStoreOptions.builder()
 new RedisSessionStore(jedisPool, fhConfig, options);
 ----
 
+=== Read-only mode
+
+A process can take its features from Redis alone, with no connection to FeatureHub: a short-lived job, one of many
+workers, a process that isn't allowed to reach FeatureHub, or one whose Redis user may only read. Choose it with
+`EdgeFeatureHubConfig.readOnly(apiKey)`, or `EdgeFeatureHubConfig.readOnly()` to take the key from
+`FEATUREHUB_CLIENT_API_KEY`:
+
+[source,java]
+----
+FeatureHubConfig fhConfig = EdgeFeatureHubConfig.readOnly("default/3f7a1c2e-9b4d-4e8a-a6c1-5d2b7e9f0a13/x7Kq2*9vRb");
+new RedisSessionStore(jedisPool, fhConfig);
+fhConfig.init();
+----
+
+* Something else must keep Redis up to date: at least one process with a FeatureHub connection and an ordinary
+  `RedisSessionStore` for the same environment, on the same Redis with the same prefix.
+* The API key must be client evaluated. It only names the environment, and is sent nowhere.
+* There is no connection to FeatureHub, whatever the Edge URL, mode or `FEATUREHUB_EDGE_URL` and
+  `FEATUREHUB_CONNECT_*` say. A config with an API key and no Edge URL is still an error unless you ask for read-only
+  mode.
+* The store reads Redis at the start, then every `refreshTimeoutSeconds`, which is 5 seconds unless you give it
+  another interval: that is how long a change takes to arrive. It must be more than 0.
+* It never writes, so a Redis user that may only `GET` and `MGET` (and connect) is enough. Features your own code
+  gives the repository are not written either.
+* If Redis has no features yet the config is not ready, and `waitForReady` returns false at its timeout; the store
+  keeps looking, and the config becomes ready once they are there. If Redis fails, or loses the features, the config
+  keeps the features it has.
+* Create the store before the config starts (`init()`, `newContext()` or `waitForReady`): starting without one is a
+  `FeatureHubValidationException`, as is a server evaluated key, a key with no environment id, or no key. Closing
+  the config closes the store.
+* A `LocalYamlFeatureStore` can be used as well, created before or after the Redis store: the Redis features win.
+
 The store uses `jedis 7.1.0` as its client dependency; include it in your project alongside
 `io.featurehub.sdk:redis-store`.
+
+== Serving features to your own clients
+
+A server can pass the features it gets from FeatureHub on to its own clients (browsers, mobile apps, other
+services), so they don't each need a connection to FeatureHub. The server needs a client evaluated key.
+
+=== On the server: `FeatureSnapshotStore` and `SnapshotHandler`
+
+A `FeatureSnapshotStore` follows the repository and turns its features into a snapshot for each request's context.
+Create it after any other store and before `init()`:
+
+[source,java]
+----
+FeatureHubConfig fhConfig = EdgeFeatureHubConfig.fromEnvironment();
+FeatureSnapshotStore snapshots = new FeatureSnapshotStore(fhConfig);
+SnapshotHandler handler = new SnapshotHandler(snapshots, fhConfig.getInternalRepository().getJsonObjectMapper());
+fhConfig.init();
+----
+
+`SnapshotHandler` answers `GET /features` in any HTTP framework: give it the request's raw query string and its
+`If-None-Match` header, and send back the status, headers and body it returns (200 with an `ETag`, 304 when
+nothing changed, 400 for a context it can't use, 503 until there are features). The query parameters are the
+context (`/features?userkey=user-123&country=nz`), and the features are evaluated for it. Value interceptors are
+never applied.
+
+A request with no query parameters is evaluated as for an empty context, unless you call
+`handler.serveStrategiesWithoutContext(true)`, when it gets the features with their rollout strategies. A client
+that evaluates its features itself sends no context, so it needs this; but it shows every strategy and its values
+to the client, so only turn it on for clients you trust.
+
+`snapshots.featureSnapshot(context, includeStrategies)` gives the snapshot and its ETag directly, if you would
+rather write the endpoint yourself. With a server evaluated key the store does nothing, and every request gets 503.
+
+=== On the client: `EdgeFeatureHubConfig.forFeaturesUrl`
+
+A config for your server's features URL has no API key and never talks to FeatureHub. It polls, actively by
+default:
+
+[source,java]
+----
+FeatureHubConfig fhConfig = EdgeFeatureHubConfig.forFeaturesUrl("https://api.example.com/features");
+fhConfig.restActive(Duration.ofSeconds(30)).init();
+----
+
+The interval is required, here or in `FEATUREHUB_CONNECT_INTERVAL`: without one it is a
+`FeatureHubValidationException`. `FEATUREHUB_POLLING_REQ_TIMEOUT` and `fhConfig.header(name, value)` apply to these
+requests too, and a header changed later is used from the next request.
+
+The context is not sent: the server serves the features with their strategies, and each context evaluates them
+itself, as with a client evaluated key. With `forFeaturesUrl(url, true)` the context is sent as query parameters and
+the server evaluates the features, and the config holds a single context, as with a server evaluated key. The OKHttp,
+Jersey 2 and Jersey 3 clients all support it.
 
 == Testing with the Test API
 
 FeatureHub provides a Test API endpoint that lets tests update feature values at runtime without restarting
 the server. This is used to drive CI/CD integration tests and BDD scenarios.
 
-Obtain a `TestApi` from the config (each transport implementation registers one via `ServiceLoader`):
+Each client library has a `TestApi`: `io.featurehub.okhttp.TestClient`, or `TestSDKClient` for Jersey. The simplest
+way to use it is `updateFeature`, whose `FeatureUpdateResult` says what Edge did (`APPLIED`, `UNCHANGED`, `INVALID`,
+`FORBIDDEN`, `NOT_FOUND`, `NOT_POSSIBLE`, `UNAVAILABLE` or `FAILED`). It never throws and never retries:
 
 [source,java]
 ----
-TestApi testApi = fhConfig.newTestApi();
+TestApi testApi = new TestClient(fhConfig);
+
+FeatureUpdateResult result = testApi.updateFeature("MY_FEATURE", new FeatureStateUpdate().lock(false).value(true));
+
+if (result.getOutcome() == FeatureUpdateResult.Outcome.NOT_POSSIBLE) {
+    // the feature is locked: unlock it in the same update (lock false)
+}
+----
+
+`setFeatureState` is the older form:
+
+[source,java]
+----
 
 // change a feature — uses the first/only configured API key
 TestApiResult result = testApi.setFeatureState(
@@ -1031,11 +1301,11 @@ testApi.setFeatureState(specificApiKey, "MY_FEATURE", update);
 |Request was accepted.
 
 |`isChanged()`
-|201
+|200 or 201
 |Feature value was updated.
 
 |`isNotChanged()`
-|200 or 202
+|202
 |Feature was already in the requested state.
 
 |`isNonsense()`
@@ -1055,7 +1325,7 @@ testApi.setFeatureState(specificApiKey, "MY_FEATURE", update);
 |Operation not possible in current state (e.g. value change without unlocking first).
 |===
 
-See `examples/todo-cuke-java` for a complete BDD test harness using the Test API.
+See `examples/todo-server-tests` for a complete test harness using the Test API.
 
 == Hacking the SDK
 
@@ -1074,6 +1344,26 @@ There is an example in `examples/migration-check` which does a REST connection i
 the features, it will update the repository, allowing the features to be evaluated correctly, but stop the
 REST connection and swap to SSE.
 
+If your edge service is given a server evaluated context (`contextChange(header, contextSha)` with a header), its
+features can arrive after that context has changed again, and would then be taken for the new context's. So take a
+`FeatureReceiver` for each request or connection, for the header it was made with, and give it what that request
+brings instead of giving it to the repository directly:
+
+[source,java]
+----
+@Override
+public Future<Readiness> contextChange(String header, String contextSha) {
+  FeatureReceiver receiver = repository.receiverFor(header);
+  // ... make the request with this header and contextSha, then when it answers:
+  receiver.updateFeatures(features, "my-edge");   // ignored, returning false, if the context has changed since
+  ...
+}
+----
+
+A receiver ignores features, single updates, deletes, failures and a stale environment once the context has changed.
+Checking that and applying them is one step, whatever thread calls it. Notifying the repository directly still works,
+and is fine for an edge service that is never given a context.
+
 === Customising the repository
 
 By default `EdgeFeatureHubConfig` creates a `ClientFeatureRepository` with a single background thread.
@@ -1089,6 +1379,9 @@ FeatureRepository repo = new ClientFeatureRepository(myExecutorService);
 
 fhConfig.setRepository(repo);
 ----
+
+`fhConfig.close()` closes the repository the config created, along with its threads and any stores, listeners and
+interceptors registered with it. A repository you supply is yours, and others may be using it, so close it yourself.
 
 == Working with the repository
 

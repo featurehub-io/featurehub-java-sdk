@@ -24,11 +24,17 @@ public class HealthResource {
 
   @RequestMapping("/liveness")
   public String liveness() {
-    if (featureHubConfig.getReadiness() == Readiness.Ready) {
+    if (hasFeatures()) {
       return "yes";
     }
 
     log.warn("FeatureHub connection not yet available, reporting not live.");
     throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+  }
+
+  // Stale still has its features (the connection may have stopped for good), so restarting would only lose them
+  private boolean hasFeatures() {
+    final Readiness readiness = featureHubConfig.getReadiness();
+    return readiness == Readiness.Ready || readiness == Readiness.Stale;
   }
 }

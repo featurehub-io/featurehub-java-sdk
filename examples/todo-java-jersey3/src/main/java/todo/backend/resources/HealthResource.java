@@ -29,10 +29,27 @@ public class HealthResource {
   @GET
   @Path(("/liveness"))
   public Response liveness() {
-    if (featureHub.getConfig().getReadiness() == Readiness.Ready) {
+    if (hasFeatures()) {
       return Response.ok().build();
     }
 
     return Response.serverError().build();
+  }
+
+
+  @GET
+  @Path(("/readiness"))
+  public Response readiness() {
+    if (hasFeatures()) {
+      return Response.ok().build();
+    }
+
+    return Response.serverError().build();
+  }
+
+  // Stale still has its features (the connection may have stopped for good), so restarting would only lose them
+  private boolean hasFeatures() {
+    final Readiness readiness = featureHub.getConfig().getReadiness();
+    return readiness == Readiness.Ready || readiness == Readiness.Stale;
   }
 }

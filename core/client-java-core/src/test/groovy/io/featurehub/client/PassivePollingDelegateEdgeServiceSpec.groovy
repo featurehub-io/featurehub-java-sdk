@@ -15,6 +15,7 @@ class PassivePollingDelegateEdgeServiceSpec extends Specification {
   def setup() {
     inner = Mock(EdgeService)
     repo = Mock(InternalFeatureRepository)
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     executor = Executors.newSingleThreadExecutor()
     repo.getExecutor() >> executor
     repo.getReadiness() >> Readiness.Ready
@@ -31,7 +32,7 @@ class PassivePollingDelegateEdgeServiceSpec extends Specification {
   def "first poll always proceeds regardless of currentInterval"() {
     given:
       inner.isStopped() >> false
-      inner.currentInterval() >> 30
+      inner.currentIntervalMs() >> 30000
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
       def service = new PassivePollingDelegateEdgeService(inner, repo)
     when:
@@ -48,7 +49,7 @@ class PassivePollingDelegateEdgeServiceSpec extends Specification {
   def "poll within currentInterval is throttled and returns readiness without delegating"() {
     given:
       inner.isStopped() >> false
-      inner.currentInterval() >>> [30, 3600]  // 30s for first poll check, 3600s for second → throttled
+      inner.currentIntervalMs() >>> [30000, 3600000]  // 30s for first poll check, 3600s for second → throttled
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
       def service = new PassivePollingDelegateEdgeService(inner, repo)
       service.poll().get(5, TimeUnit.SECONDS)   // first poll — sets whenLastPolled to now
@@ -66,7 +67,7 @@ class PassivePollingDelegateEdgeServiceSpec extends Specification {
   def "poll after currentInterval has elapsed delegates to inner again"() {
     given:
       inner.isStopped() >> false
-      inner.currentInterval() >> 1   // 1-second interval so we only need a short sleep
+      inner.currentIntervalMs() >> 1000   // 1-second interval so we only need a short sleep
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
       def service = new PassivePollingDelegateEdgeService(inner, repo)
       service.poll().get(5, TimeUnit.SECONDS)   // first poll — sets whenLastPolled to now (given:, not counted)
@@ -85,7 +86,7 @@ class PassivePollingDelegateEdgeServiceSpec extends Specification {
   def "after a successful poll the next immediate poll is throttled by a large interval"() {
     given: "30s interval lets the first poll through (constructor: now-1min); 3600s throttles the second"
       inner.isStopped() >> false
-      inner.currentInterval() >>> [30, 3600]
+      inner.currentIntervalMs() >>> [30000, 3600000]
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
       def service = new PassivePollingDelegateEdgeService(inner, repo)
     when:

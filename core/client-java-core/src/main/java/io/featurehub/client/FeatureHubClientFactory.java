@@ -22,4 +22,14 @@ public interface FeatureHubClientFactory {
   @NotNull Supplier<EdgeService> createRestEdge(@NotNull FeatureHubConfig config, int timeoutInSeconds, boolean amPollingDelegate);
 
   @NotNull Supplier<TestApi> createTestApi(@NotNull FeatureHubConfig config);
+
+  /**
+   * A client for your own server's snapshots (feature-snapshot-protocol.yaml client), for a config made with
+   * {@link EdgeFeatureHubConfig#forFeaturesUrl(String)}. It is wrapped in active or passive polling as FeatureHub
+   * polling is.
+   */
+  default @NotNull Supplier<EdgeService> createSnapshotEdge(@NotNull FeatureHubConfig config,
+                                                            @Nullable InternalFeatureRepository repository) {
+    throw new UnsupportedOperationException(getClass().getName() + " can't fetch features from a features URL");
+  }
 }

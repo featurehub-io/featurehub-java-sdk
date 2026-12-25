@@ -17,6 +17,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
   def setup() {
     inner = Mock(EdgeService)
     repo = Mock(InternalFeatureRepository)
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
     executor = Executors.newSingleThreadExecutor()
     repo.getExecutor() >> executor
     repo.getReadiness() >> Readiness.Ready
@@ -43,7 +44,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
     given:
       inner.isStopped() >> false
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
-      inner.currentInterval() >> 60
+      inner.currentIntervalMs() >> 60000
       def service = serviceWithPreCancelledTimer()
 
     when:
@@ -61,7 +62,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
       inner.isStopped() >> false
       inner.needsContextChange("userkey=fred", _ as String) >> true
       inner.contextChange("userkey=fred", _ as String) >> CompletableFuture.completedFuture(Readiness.Ready)
-      inner.currentInterval() >> 60
+      inner.currentIntervalMs() >> 60000
       def service = serviceWithPreCancelledTimer()
 
     when:
@@ -73,12 +74,55 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
       0 * inner.close()
   }
 
+  // each timer that has been given a poll to make and not been cancelled will make it, and then schedule the next
+  private ActivePollingDelegateEdgeService serviceCountingPending(Set<Timer> pending) {
+    return new ActivePollingDelegateEdgeService(inner, repo) {
+      @Override
+      protected Timer newTimer() {
+        return new Timer(true) {
+          @Override
+          void schedule(TimerTask task, long delay) { pending.add(this) }
+
+          @Override
+          void cancel() {
+            pending.remove(this)
+            super.cancel()
+          }
+        }
+      }
+    }
+  }
+
+  def "a context change leaves one poll scheduled, not two that each keep polling for ever"() {
+    given:
+      Set<Timer> pending = Collections.synchronizedSet([] as Set)
+      inner.isStopped() >> false
+      inner.needsContextChange(_, _) >> true
+      inner.contextChange(_, _) >> CompletableFuture.completedFuture(Readiness.Ready)
+      inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
+      inner.currentIntervalMs() >> 60000
+      def service = serviceCountingPending(pending)
+    when: "the first context connects"
+      service.contextChange("plan=free,userkey=ling", "sha-ling").get()
+    then:
+      pending.size() == 1
+    when: "it changes, and is then polled, while a poll is scheduled"
+      service.contextChange("plan=paid,userkey=ling", "sha-paid").get()
+      service.poll().get()
+    then:
+      pending.size() == 1
+    when:
+      service.close()
+    then:
+      pending.empty
+  }
+
   def "postPollActivity schedules the next poll at currentInterval seconds after a successful poll"() {
     given:
       def mockTimer = Mock(Timer)
       inner.isStopped() >> false
       inner.poll() >> CompletableFuture.completedFuture(Readiness.Ready)
-      inner.currentInterval() >> 60
+      inner.currentIntervalMs() >> 60000
       def service = new ActivePollingDelegateEdgeService(inner, repo) {
         @Override
         protected Timer newTimer() { return mockTimer }
@@ -124,7 +168,7 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
       def latch = new CountDownLatch(2)
       def pollCount = new AtomicInteger(0)
       inner.isStopped() >> { pollCount.get() >= 2 }
-      inner.currentInterval() >> 0  // schedule immediately so the test doesn't wait
+      inner.currentIntervalMs() >> 1  // schedule (almost) immediately, 0 would mean poll once so the test doesn't wait
       inner.poll() >> {
         pollCount.incrementAndGet()
         latch.countDown()

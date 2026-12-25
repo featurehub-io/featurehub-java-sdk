@@ -1,40 +1,47 @@
 package io.featurehub.okhttp
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import io.featurehub.client.ActivePollingDelegateEdgeService
 import io.featurehub.client.FeatureHubConfig
 import io.featurehub.client.InternalFeatureRepository
+import io.featurehub.client.PassivePollingDelegateEdgeService
 import io.featurehub.client.Readiness
 import io.featurehub.client.edge.EdgeRetryer
 import io.featurehub.javascript.Jackson2ObjectMapper
-import io.featurehub.javascript.JavascriptObjectMapper
-import io.featurehub.sse.model.FeatureEnvironmentCollection
+import io.featurehub.sse.model.SSEResultState
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import spock.lang.Specification
 
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * The OKHttp polling client's wiring: the rules it follows are EdgePolling's (core EdgePollingSpec), these check
+ * that what it sends and receives reaches them.
+ */
 class RestClientSpec extends Specification {
   RestClient client
   MockWebServer mockWebServer
   FeatureHubConfig config
   InternalFeatureRepository repo
-  ObjectMapper mapper
-  JavascriptObjectMapper fhMapper
+  Map<String, String> extraHeaders = [:]
+
+  static final String ENV = 'b4e1d6a2-6f3c-4e8b-9a2d-0c1f2e3d4a5b'
 
   def setup() {
-    mapper = new ObjectMapper()
-    fhMapper = new Jackson2ObjectMapper()
     config = Mock()
     repo = Mock()
-    repo.getJsonObjectMapper() >> fhMapper
+    repo.applyForContext(*_) >> { a -> a[1].run(); true }
+    repo.getJsonObjectMapper() >> new Jackson2ObjectMapper()
     config.repository >> repo
     mockWebServer = new MockWebServer()
 
     def url = mockWebServer.url("/").toString()
     config.baseUrl() >> url.substring(0, url.length() - 1)
-    config.apiKeys() >> ["one", "two"]
+    config.apiKeys() >> ["ling", "orm"]
     config.serverEvaluation >> true
+    config.getExtraHeaders() >> { extraHeaders }
     client = new RestClient(config, EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().rest().build(), 0)
-    mockWebServer.url("/features")
   }
 
   def cleanup() {
@@ -42,221 +49,208 @@ class RestClientSpec extends Specification {
     mockWebServer.shutdown()
   }
 
-  def "a request for a known feature set with zero features"() {
-    given: "a response"
-      mockWebServer.enqueue(new MockResponse().with {
-        setBody(mapper.writeValueAsString([new FeatureEnvironmentCollection().id(UUID.randomUUID()).features([])]))
-        setResponseCode(200)
-      })
-    when:
-      client.poll().get()
-    then:
-      1 * repo.updateFeatures([], "polling")
+  static String body(String features = '[]', Integer pollInterval = null) {
+    return """[{"id": "${ENV}", "features": ${features}${pollInterval == null ? '' : ", \"pollInterval\": ${pollInterval}"}}]"""
   }
 
-  def "a request with an etag and a cache-control should work as expected"() {
-    given: "a etag and cache control response"
-      mockWebServer.enqueue( new MockResponse().with {
-        setBody(mapper.writeValueAsString([new FeatureEnvironmentCollection().id(UUID.randomUUID()).features([])]))
-        setHeader("etag", "etag12345")
-        setResponseCode(200)
-      })
-    and: "a new response with a 236"
-      mockWebServer.enqueue( new MockResponse().with {
-        setBody(mapper.writeValueAsString([new FeatureEnvironmentCollection().id(UUID.randomUUID()).features([])]))
-        setHeader("etag", "etag12345")
-        setHeader("cache-control", "bork, bork, max-age=20, sister")
-        setResponseCode(236)
-      })
-    when:
-      def future = client.poll()
-      def req1 = mockWebServer.takeRequest()
-      future.get()
-      def etag = client.etag
-    and:
-      def future2 = client.poll()
-      def req2 = mockWebServer.takeRequest()
-      future2.get()
-      def interval = client.pollingInterval
-    then:
-      2 * repo.updateFeatures([], "polling")
-      req1.requestUrl.queryParameter("contextSha") == "0"
-      etag == "etag12345"
-      interval == 20
-      req2.getHeader("if-none-match") == "etag12345"
-      client.stopped
+  MockResponse response(int status, String body = null, Map<String, String> headers = [:]) {
+    def r = new MockResponse().setResponseCode(status)
+    if (body != null) r.setBody(body)
+    headers.each { k, v -> r.setHeader(k, v) }
+    return r
   }
 
-  def "a 400 request prevents further requests"() {
-    given: "a response"
-      mockWebServer.enqueue(new MockResponse().with {
-        setResponseCode(400)
-      })
+  def "a poll asks for every API key, the context and sdk_version 2, and applies what comes back"() {
+    given:
+      mockWebServer.enqueue(response(200, body('[{"id": "' + UUID.randomUUID() + '", "key": "kwong", "version": 1, "type": "BOOLEAN", "value": true}]')))
     when:
-      def future = client.poll()
-      mockWebServer.takeRequest()
+      def future = client.contextChange("userkey=ling", "sha-ling")
+      def req = mockWebServer.takeRequest()
       future.get()
     then:
-      !client.canMakeRequests()
+      req.path == '/features?apiKey=ling&apiKey=orm&contextSha=sha-ling&sdk_version=2'
+      req.getHeader('x-featurehub') == 'userkey=ling'
+      req.getHeader('X-SDK').startsWith('Java-OKHTTP')
+      1 * repo.updateFeatures({ it*.key == ['kwong'] && it[0].environmentId.toString() == ENV }, "polling")
   }
 
-  def "a 404 request prevents further requests"() {
-    given: "a response"
-      mockWebServer.enqueue(new MockResponse().with {
-        setResponseCode(404)
-      })
+  def "the ETag of an applied response is sent with the next poll, and still after a 304"() {
+    given:
+      mockWebServer.enqueue(response(200, body(), [etag: '"etag-isaan"']))
+      mockWebServer.enqueue(response(304))
+      mockWebServer.enqueue(response(304))
     when:
-      def future = client.poll()
-      mockWebServer.takeRequest()
-      future.get()
+      3.times { client.poll().get() }
+      def reqs = (1..3).collect { mockWebServer.takeRequest() }
     then:
-      !client.canMakeRequests()
-  }
-
-  def "a 500 does not prevent requests but is ignored"() {
-    given: "a response"
-      mockWebServer.enqueue(new MockResponse().with {
-        setResponseCode(500)
-      })
-    when:
-      def future = client.poll()
-      mockWebServer.takeRequest()
-      def result = future.get()
-    then:
-      result == Readiness.NotReady
-      1 * repo.getReadiness() >> Readiness.NotReady
-    when: "followed by a success"
-      mockWebServer.enqueue( new MockResponse().with {
-        setBody(mapper.writeValueAsString([new FeatureEnvironmentCollection().id(UUID.randomUUID()).features([])]))
-        setHeader("etag", "etag12345")
-        setResponseCode(200)
-      })
-    and:
-      client.poll().get()
-    then:
-      client.canMakeRequests()
-      1 * repo.getReadiness() >> Readiness.Ready
+      reqs[0].getHeader('If-None-Match') == null
+      reqs[1].getHeader('If-None-Match') == '"etag-isaan"'
+      reqs[2].getHeader('If-None-Match') == '"etag-isaan"'
       1 * repo.updateFeatures(_, "polling")
   }
 
-  def "a context header causes the connection to be tried with a contextSha"() {
-    given: "a response"
-      mockWebServer.enqueue(new MockResponse().with {
-        setResponseCode(500)
-      })
+  def "Cache-Control is ignored, a pollInterval in the body replaces the interval"() {
+    given:
+      client = new RestClient(config, EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().rest().build(), 60)
+      mockWebServer.enqueue(response(200, body(), ['cache-control': 'max-age=20']))
+      mockWebServer.enqueue(response(200, body('[]', 30)))
     when:
-      def future = client.contextChange("header1", "sha-value")
-      def req1 = mockWebServer.takeRequest()
-      future.get()
+      client.poll().get()
     then:
-      req1.requestUrl.queryParameter("contextSha") == "sha-value"
-      req1.requestUrl.queryParameterValues("apiKey") == ["one", "two"]
-      req1.getHeader("x-featurehub") == "header1"
+      client.currentIntervalMs() == 60_000
+    when:
+      client.poll().get()
+    then:
+      client.currentIntervalMs() == 30_000
+      client.currentInterval() == 30
   }
 
-  def "a 401 request prevents further requests"() {
+  def "a 236 applies the features, marks the environment stale and stops polling"() {
     given:
-      mockWebServer.enqueue(new MockResponse().with {
-        setResponseCode(401)
-      })
+      mockWebServer.enqueue(response(236, body()))
     when:
-      def future = client.poll()
-      mockWebServer.takeRequest()
-      future.get()
+      client.poll().get()
+      client.poll().get()
     then:
-      !client.canMakeRequests()
+      1 * repo.updateFeatures(_, "polling")
+      1 * repo.markEnvironmentStale()
+      client.stopped
+      mockWebServer.requestCount == 1
   }
 
-  def "a 403 request prevents further requests"() {
+  def "a #status notifies failure and stops polling, whatever the readiness"() {
     given:
-      mockWebServer.enqueue(new MockResponse().with {
-        setResponseCode(403)
-      })
+      mockWebServer.enqueue(response(status))
     when:
-      def future = client.poll()
-      mockWebServer.takeRequest()
-      future.get()
+      client.poll().get()
+      def polled = client.poll()
+      def changed = client.contextChange("userkey=orm", "sha-orm")
     then:
-      !client.canMakeRequests()
+      1 * repo.notify(SSEResultState.FAILURE, "polling")
+      client.stopped
+      polled.done
+      changed.done
+      mockWebServer.requestCount == 1
+    where:
+      status << [400, 401, 403, 404, 429]
   }
 
-  def "a 304 response is silently ignored — no update, no failure notification"() {
+  def "a #status, or a server that can't be reached, keeps polling and notifies nothing"() {
     given:
-      mockWebServer.enqueue(new MockResponse().with {
-        setResponseCode(304)
-      })
+      mockWebServer.enqueue(response(status, 'keep silent'))
     when:
-      def future = client.poll()
-      mockWebServer.takeRequest()
-      def result = future.get()
+      def result = client.poll().get()
     then:
       result == Readiness.Ready
-      1 * repo.getReadiness() >> Readiness.Ready
-      0 * repo.updateFeatures(_, _)
-      0 * repo.notify(_, _)
+      _ * repo.getReadiness() >> Readiness.Ready
+      0 * repo.notify(*_)
+      0 * repo.updateFeatures(*_)
+      !client.stopped
+    when:
+      mockWebServer.shutdown()
+      client.poll().get()
+    then:
+      0 * repo.notify(*_)
+      !client.stopped
+    where:
+      status << [500, 503]
   }
 
-  // ---------------------------------------------------------------------------
-  // needsContextChange — unit tests (no network required)
-  // ---------------------------------------------------------------------------
-
-  def "needsContextChange returns true when no prior poll has set an etag"() {
-    // etag is null by default — always triggers a poll to get initial data
-    expect:
-      client.needsContextChange('any-header', 'any-sha')
-  }
-
-  def "needsContextChange returns true when repository is not yet ready"() {
+  def "a 200 that is not an array of environments is ignored"() {
     given:
-      client.setEtag("etag-abc")
-      // repo.getReadiness() not stubbed → returns null → null != Readiness.Ready → true
-    expect:
-      client.needsContextChange('any-header', 'any-sha')
+      mockWebServer.enqueue(response(200, """{"id": "${ENV}", "features": []}"""))
+    when:
+      client.poll().get()
+    then:
+      0 * repo.updateFeatures(*_)
+      0 * repo.notify(*_)
+      !client.stopped
   }
 
-  def "needsContextChange returns true for server-eval client when header has changed from current"() {
-    given: "etag set, repo ready, server-eval (setup default), header differs from current null"
-      client.setEtag("etag-abc")
-      repo.getReadiness() >> Readiness.Ready
-      // xFeaturehubHeader starts as null; 'new-header' != null is a change
-    expect:
-      client.needsContextChange('new-header', 'any-sha')
-  }
-
-  def "needsContextChange returns false for server-eval client when header is unchanged"() {
+  def "extra headers are sent, but never in place of the SDK's own"() {
     given:
-      client.setEtag("etag-abc")
-      repo.getReadiness() >> Readiness.Ready
-      client.@xFeaturehubHeader = 'current-header'
-    expect:
-      !client.needsContextChange('current-header', 'any-sha')
+      extraHeaders = ['X-Gateway': 'chago', 'X-FeatureHub': 'fiona', 'If-None-Match': 'tofu']
+      mockWebServer.enqueue(response(500))
+    when:
+      def future = client.poll()
+      def req = mockWebServer.takeRequest()
+      future.get()
+    then:
+      req.getHeader('X-Gateway') == 'chago'
+      req.getHeader('x-featurehub') == null
+      req.getHeader('If-None-Match') == null
   }
 
-  def "needsContextChange returns false when newHeader is null — no user context to push"() {
-    given:
-      client.setEtag("etag-abc")
-      repo.getReadiness() >> Readiness.Ready
-    expect:
-      !client.needsContextChange(null, 'any-sha')
-  }
-
-  def "needsContextChange returns false for client-eval client regardless of header change"() {
-    given: "a client configured for client-side evaluation"
-      def localConfig = Mock(FeatureHubConfig)
-      def localRepo = Mock(InternalFeatureRepository)
-      localRepo.getJsonObjectMapper() >> fhMapper
-      localConfig.repository >> localRepo
-      def url = mockWebServer.url("/").toString()
-      localConfig.baseUrl() >> url.substring(0, url.length() - 1)
-      localConfig.apiKeys() >> ["one"]
-      localConfig.isServerEvaluation() >> false   // client-eval
-      def localClient = new RestClient(localRepo, localConfig,
-        EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().rest().build(), 0, false)
-      localClient.setEtag("etag-abc")
-      localRepo.getReadiness() >> Readiness.Ready
-    expect:
-      !localClient.needsContextChange('any-header', 'any-sha')
+  def "polling uses the buildRequest hook, so subclasses can add to the request"() {
+    given: "a client that adds a header"
+      def hooked = new RestClient(config, EdgeRetryer.EdgeRetryerBuilder.anEdgeRetrier().rest().build(), 0) {
+        @Override
+        protected okhttp3.Request buildRequest(okhttp3.Request.Builder requestBuilder) {
+          return requestBuilder.addHeader("Authorization", "Bearer kornaphat").build()
+        }
+      }
+      mockWebServer.enqueue(response(500))
+    when:
+      def future = hooked.poll()
+      def req = mockWebServer.takeRequest()
+      future.get()
+    then:
+      req.getHeader("Authorization") == "Bearer kornaphat"
     cleanup:
-      localClient.close()
+      hooked.close()
+  }
+
+  def "once FeatureHub rejects us, active polling stops"() {
+    given:
+      repo.getExecutor() >> Executors.newSingleThreadExecutor()
+      def polling = new ActivePollingDelegateEdgeService(client, repo)
+      mockWebServer.enqueue(response(404))
+      5.times { mockWebServer.enqueue(response(500)) }
+    when:
+      polling.poll().get()
+      Thread.sleep(500)
+    then:
+      mockWebServer.requestCount == 1
+    cleanup:
+      polling.close()
+  }
+
+  def "with an interval of 0, active polling makes exactly one request"() {
+    given:
+      repo.getExecutor() >> Executors.newSingleThreadExecutor()
+      def polling = new ActivePollingDelegateEdgeService(client, repo)
+      5.times { mockWebServer.enqueue(response(200, body('[]', 5))) }
+    when:
+      polling.poll().get()
+      Thread.sleep(500)
+    then:
+      mockWebServer.requestCount == 1
+      !client.stopped
+    cleanup:
+      polling.close()
+  }
+
+  def "closing polling after FeatureHub rejected us still shuts down the client"() {
+    given:
+      repo.getExecutor() >> Executors.newSingleThreadExecutor()
+      def polling = new PassivePollingDelegateEdgeService(client, repo)
+      mockWebServer.enqueue(response(404))
+      polling.poll().get()
+      assert client.isStopped()
+    when:
+      polling.close()
+    then:
+      client.client.dispatcher().executorService().isShutdown()
+  }
+
+  def "a server evaluated context change makes a request only for a new context"() {
+    given:
+      repo.getReadiness() >> Readiness.Ready
+      mockWebServer.enqueue(response(200, body(), [etag: '"etag-ling"']))
+      client.contextChange("plan=free,userkey=ling", "sha-ling").get()
+    expect:
+      !client.needsContextChange("plan=free,userkey=ling", "sha-ling")
+      client.needsContextChange("plan=paid,userkey=ling", "sha-paid")
+      mockWebServer.takeRequest(1, TimeUnit.SECONDS) != null
   }
 }

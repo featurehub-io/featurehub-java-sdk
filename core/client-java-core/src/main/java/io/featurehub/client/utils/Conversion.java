@@ -22,8 +22,7 @@ public class Conversion {
     if (value == null) return null;
 
     if (type == FeatureValueType.NUMBER) {
-      if (value instanceof Number) return new BigDecimal(value.toString());
-      try {
+      try { // NaN and Infinity are Numbers a BigDecimal can't hold
         return new BigDecimal(value.toString());
       } catch (Exception e) {
         log.debug("Cannot convert '{}' to a number for key '{}'", value, key);
@@ -39,22 +38,23 @@ public class Conversion {
     }
 
     if (type == FeatureValueType.JSON) {
+      // a string is taken as the JSON text it holds; anything else is turned into JSON text
+      // (feature-store.yaml yaml.interceptor.converts_to_the_feature_type)
       if (value instanceof String) {
-        try {
-          // is it JSON already? if so, return it as such
-          repository.getJsonObjectMapper().readMapValue(value.toString());
-          return value;
-        } catch (Exception e) {
-          // ignore
-        }
+        return value;
       }
 
-      return repository.getJsonObjectMapper().writeValueAsString(value);
+      try {
+        return JsonText.write(repository.getJsonObjectMapper(), value);
+      } catch (Exception e) {
+        log.debug("Cannot convert '{}' to JSON for key '{}'", value, key);
+        return null;
+      }
     }
 
     // Unknown type — return primitives as-is (Number as BigDecimal), objects as JSON
     if (value instanceof Boolean || value instanceof String) return value;
     if (value instanceof Number) return new BigDecimal(value.toString());
-    return repository.getJsonObjectMapper().writeValueAsString(value);
+    return JsonText.write(repository.getJsonObjectMapper(), value);
   }
 }

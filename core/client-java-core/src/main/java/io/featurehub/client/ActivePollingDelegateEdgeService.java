@@ -9,7 +9,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class ActivePollingDelegateEdgeService extends BasePollingDelegateEdgeService{
+  // guarded by timerLock. Only ever one poll scheduled: a poll and a context change can finish together
   private Timer timer;
+  private final Object timerLock = new Object();
   private static final Logger log = LoggerFactory.getLogger(ActivePollingDelegateEdgeService.class);
 
   /**
@@ -32,19 +34,26 @@ public class ActivePollingDelegateEdgeService extends BasePollingDelegateEdgeSer
   protected void postPollActivity() {
     super.postPollActivity();
 
-    if (!edgeService.isStopped()) {
-      timer = newTimer(); // once its canceled, you can't reuse it
+    // featurehub-protocol.yaml polling_transport.active_polling: wait the full interval from when this poll finished,
+    // succeeded or not. An interval of 0 polls once and never again (interval.zero_polls_once).
+    final long interval = edgeService.currentIntervalMs();
 
-      try {
-        timer.schedule(new TimerTask() {
-          @Override
-          public void run() {
-            poll();
-          }
-        }, edgeService.currentInterval() * 1000);
-      } catch (IllegalStateException e) {
-        // timer was canceled concurrently (e.g. during close() or contextChange()) - not an error
-        log.debug("Polling timer cancelled before scheduling, client is likely shutting down");
+    if (!edgeService.isStopped() && interval > 0) {
+      synchronized (timerLock) {
+        timer.cancel(); // a poll already scheduled would schedule another in turn, polling twice as often for good
+        timer = newTimer(); // once its canceled, you can't reuse it
+
+        try {
+          timer.schedule(new TimerTask() {
+            @Override
+            public void run() {
+              poll();
+            }
+          }, interval);
+        } catch (IllegalStateException e) {
+          // timer was canceled concurrently (e.g. during close() or contextChange()) - not an error
+          log.debug("Polling timer cancelled before scheduling, client is likely shutting down");
+        }
       }
     }
   }
@@ -52,7 +61,7 @@ public class ActivePollingDelegateEdgeService extends BasePollingDelegateEdgeSer
   // clean up
   @Override
   protected void prePollActivity() {
-    if (timer != null) {
+    synchronized (timerLock) {
       timer.cancel();
     }
   }

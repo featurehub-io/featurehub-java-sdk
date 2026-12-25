@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.FeatureValueType;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -83,7 +84,12 @@ public class FeatureStateBase<K> implements FeatureState<K> {
   }
 
   public String getId() {
-    return (feature.fs == null) ? "" : feature.fs.getId().toString();
+    return idOf(feature.fs);
+  }
+
+  // a feature that didn't come from FeatureHub may have no id
+  private static String idOf(@Nullable io.featurehub.sse.model.FeatureState fs) {
+    return fs == null || fs.getId() == null ? "" : fs.getId().toString();
   }
 
   @Nullable
@@ -96,7 +102,7 @@ public class FeatureStateBase<K> implements FeatureState<K> {
 
   @Override
   public boolean isLocked() {
-    return feature.fs != null && feature.fs.getL() == Boolean.TRUE;
+    return feature.fs != null && Boolean.TRUE.equals(feature.fs.getL());
   }
 
   @Override
@@ -176,15 +182,19 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     // are we a phantom feature? if so we don't know how to do anything with this, so we return
     // next if they have asked for say a BOOLEAN and we are a JSON feature, thats nonsense, return null
     if (fs == null || (passedType != null && fs.getType() != passedType)) {
+      if (fs == null && triggerUsage) {
+        repository.readNotHeld(feature.key);
+      }
+
       return null;
     }
 
     if (context != null && fs.getStrategies() != null && !fs.getStrategies().isEmpty()) {
       final Applied applied =
         repository.applyFeature(
-          fs.getStrategies(), feature.key, fs.getId().toString(), context);
+          fs.getStrategies(), feature.key, idOf(fs), context);
 
-      log.trace("feature is {}", applied);
+      log.trace("feature {} matched: {}", SafeLog.key(feature.key), applied.isMatched());
       if (applied.isMatched()) {
         final EvaluatedFeature result = EvaluatedFeature.from(fs, applied.getValue(), applied.getStrategyId());
 
@@ -201,7 +211,7 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     if (context != null) {
       context.used(value);
     } else {
-      log.trace("calling repository used with  {}", value);
+      log.trace("calling repository used with {}", SafeLog.key(feature.key));
       repository.used(value, null, null);
     }
 
@@ -221,7 +231,8 @@ public class FeatureStateBase<K> implements FeatureState<K> {
       return (value == null) || value.isNull() ? null : (value.getValue() instanceof BigDecimal ? ((BigDecimal)value.getValue())
         : new BigDecimal(value.getValue().toString()));
     } catch (Exception e) {
-      log.warn("Attempting to convert {} to BigDecimal fails as is not a number", value);
+      // its value is not logged: a damaged answer can have a URL there (featurehub_edge.request_url.in_logs)
+      log.warn("[featurehub-sdk] the value of {} is not a number", SafeLog.key(feature.key));
       return null; // ignore conversion failures
     }
   }
@@ -238,7 +249,8 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     try {
       return rawJson == null ? null : repository.getJsonObjectMapper().readValue(rawJson, type);
     } catch (IOException e) {
-      log.warn("Failed to parse JSON", e);
+      // the decoder's error can quote the value, so only its kind is logged
+      log.warn("[featurehub-sdk] unable to read the JSON value of {}: {}", SafeLog.key(feature.key), SafeLog.error(e));
       return null;
     }
   }
@@ -284,10 +296,18 @@ public class FeatureStateBase<K> implements FeatureState<K> {
 
     feature.key = featureState.getKey();
 
-    Object oldValue = feature.fs == null ? null : feature.fs.getValue();
+    final io.featurehub.sse.model.FeatureState old = feature.fs;
+    Object oldValue = old == null ? null : old.getValue();
+    boolean wasLocked = isLocked();
     feature.fs = featureState;
     Object value = convertToRespectiveType(featureState);
-    if (FeatureStateUtils.changed(oldValue, value)) {
+    // featurehub-protocol.yaml repository.feature_changes: with strategies, the value for a context can change when
+    // they do, or when only the id does, as percentages are worked out from it
+    final boolean evaluatesDifferently = old != null && (
+      !FeatureStateUtils.sameStrategies(old.getStrategies(), featureState.getStrategies()) ||
+        (!Objects.equals(old.getId(), featureState.getId()) &&
+          !FeatureStateUtils.sameStrategies(featureState.getStrategies(), null)));
+    if (FeatureStateUtils.changed(oldValue, value) || wasLocked != isLocked() || evaluatesDifferently) {
       notifyListeners();
     }
     return this;

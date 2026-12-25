@@ -3,7 +3,9 @@ package io.featurehub.sdk.redis;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisClusterOperationException;
 
+import java.util.Objects;
 import java.util.function.Function;
 
 /**
@@ -27,6 +29,30 @@ class UnifiedJedisAdapter implements RedisStoreAdapter {
     return jedis.get(key);
   }
 
+  /**
+   * MGET; where that is refused, as in a cluster with the two keys in different slots, the sha is read before and after
+   * the data until both reads agree, so the data belongs to it.
+   */
+  @Override
+  public @NotNull String[] readTogether(@NotNull String dataKey, @NotNull String shaKey) {
+    try {
+      return jedis.mget(dataKey, shaKey).toArray(new String[0]);
+    } catch (JedisClusterOperationException e) {
+      String before = jedis.get(shaKey);
+      for (int attempt = 0; ; attempt++) {
+        final String data = jedis.get(dataKey);
+        final String after = jedis.get(shaKey);
+
+        if (Objects.equals(before, after) || attempt >= 4) {
+          // after a few tries the sha read after the data is given: at worst the next refresh reads it again
+          return new String[]{data, Objects.equals(before, after) ? after : null};
+        }
+
+        before = after;
+      }
+    }
+  }
+
   @Override
   public void set(@NotNull String key, @NotNull String value) {
     jedis.set(key, value);
@@ -48,7 +74,7 @@ class UnifiedJedisAdapter implements RedisStoreAdapter {
 
     String[] newValues = computeNew.apply(new String[]{currentData, currentSha});
     if (newValues == null) {
-      return false;
+      return true;
     }
 
     jedis.set(dataKey, newValues[0]);

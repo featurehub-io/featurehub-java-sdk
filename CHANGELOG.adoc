@@ -1,5 +1,208 @@
 === Changes
 
+=== 5.2 (core), 4.2 (clients), 1.2 (redis-store and local-yaml)
+This release brings the SDK in line with the FeatureHub SDK specifications, so it behaves as every other FeatureHub
+SDK does.
+
+New:
+
+- `EdgeFeatureHubConfig.fromEnvironment()` reads the standard `FEATUREHUB_*` environment variables (edge URL, API
+  key, connect type and interval, timeouts and retry delays). Values that can't be read are a
+  `FeatureHubValidationException` (or, for the timeouts and retries, a warning). Poll intervals must be 0 or at least
+  5 seconds, and default to 180 seconds.
+- `fhConfig.header(name, value)` adds headers to every request to Edge, and a query string on the edge URL is kept.
+- `Readiness.Stale`: the features are held but may not be current (a server evaluated context is changing, or the
+  connection stopped for good after features arrived). `addConnectionEventListener` says which: `ConnectionFailed` or
+  `EnvironmentStale` (FeatureHub no longer serves the environment, after which the SDK stops asking).
+- The feature snapshot protocol: `FeatureSnapshotStore` and `SnapshotHandler` let a server serve its features to its
+  own clients (`GET /features`), and `EdgeFeatureHubConfig.forFeaturesUrl(url)` reads them, with the OKHttp, Jersey 2
+  and Jersey 3 clients.
+- `TestApi.updateFeature` returns a `FeatureUpdateResult` saying what Edge did, and never throws.
+- Read-only mode (feature-store spec 1.4.0): `EdgeFeatureHubConfig.readOnly(apiKey)` (or `readOnly()`, with the key
+  from `FEATUREHUB_CLIENT_API_KEY`) takes its features from a `RedisSessionStore` alone, with no FeatureHub connection.
+  The store reads Redis every 5 seconds unless given another interval, never writes, and keeps the features it has if
+  Redis fails or loses them.
+- Rollout strategies follow version 2.0.0 of the rollout strategy rules, and the SDK sends `sdk_version=2`.
+- The Jersey 3 todo server is the end to end tests' todo server, and `examples/todo-server-tests` are those tests in
+  Java; they run in the `e2e-tests` workflow.
+
+Changed behaviour:
+
+- With no mode chosen, server evaluated keys now stream, as client evaluated keys do.
+- Every 4xx from Edge (including 429) stops the connection for good, and 5xx and network failures are retried with
+  backoff. A stream that ends within 10 seconds counts as a failure, and the SSE read timeout defaults to 6 minutes
+  (it should be longer than 5 minutes, the longest Edge stays quiet).
+- After features have arrived, a connection that fails for good makes readiness `Stale` rather than `Failed`.
+- `TestApiResult.isChanged()` is true for a 200 (as well as a 201), and `isNotChanged()` only for a 202.
+- `Conversion` passes a JSON feature's string value through as it is, rather than quoting it.
+- `LocalYamlFeatureStore` gives features version 0 and ids from a SHA-256 of their key (the same in every SDK), and
+  the interceptor never creates a feature. A whole-number float in the YAML is a whole number.
+- `RedisSessionStore` merges with what other instances wrote (newer versions win), removes deleted features from
+  Redis, and refuses server evaluated keys. Its SHA key is the same in every SDK. A string feature set to the empty
+  string is now written to Redis as `""`; it was left out, so other instances read it as having no value.
+
+- An interval is required for a features URL (`forFeaturesUrl`); there is no 180 second default.
+- `RedisSessionStore` also refuses a config with no API key.
+- `RedisSessionStore` follows feature-store spec 1.3.0: it follows FeatureHub's updates before reading Redis, so a full
+  set sent meanwhile is written rather than missed, and the stored features don't replace it. A single update is never
+  written as the whole set, only FeatureHub's features are written (not another store's), and a failed write is tried
+  again. A refresh no longer replaces features FeatureHub has sent, and gives the repository features another process
+  merged into this one's write. A deletion that could not be written is not brought back by a refresh, and the next
+  write removes it.
+- `RedisSessionStore` writes FeatureHub's updates on a thread of its own, in order, so retrying a write while Redis is
+  down no longer holds the repository's thread.
+- `init(timeout, unit)` throws a `FeatureHubValidationException` for a configuration mistake, rather than logging it
+  and leaving a config that is never ready.
+- A feature deleted and made again with the same key (a new id, and a lower version) replaces the old one when
+  FeatureHub's next full set arrives; it was ignored until its version passed the old one's. A set holding a key twice
+  (several API keys) takes the highest version. In read-only mode the store's set replaces what is held, whatever the
+  versions.
+- A server evaluated key is for one user: `build()` refuses a context with another user key, or one that signs the
+  user in or out. Its future fails with an `AnotherUserException`, no request is made and the context goes back to
+  what it was. Close the config and create a new one for another user. `init()` connects without saying who the user
+  is, so the user key set after it is the user's.
+- After a change of context, the first full set replaces everything held whatever its versions, and until it arrives a
+  single feature or a delete changes nothing (stores are still told). A full set whose listener changes the context is
+  the previous context's: readiness stays `Stale` until the new context's arrives.
+- After a context changes and changes back, what a request for the first one brings is still ignored.
+- Nothing the SDK logs, at any level, and no error it gives the application, has a URL's user and password or query,
+  an API key or the user's context. A URL is logged as its host and its path up to `/features`, and another library's
+  error (OKHttp's, Jersey's, a JSON parser's) only as what kind of error it is, as its text often has the URL or the
+  body. A feature's key is only logged if it has nothing but letters, digits, `_`, `.` and `-`, its version only if it
+  is a number, and its value never. A URL OKHttp refuses is a failed request: polling and the feature updater threw
+  OKHttp's error, which quotes it. The local YAML and Redis stores follow the same rule.
+- Once FeatureHub has sent its features, a store's copy of a feature at the version held but with another key or type
+  (from before a rename, say) changes nothing, in the repository or the snapshot store's copy: it undid the rename.
+  A store's newer version is still applied. With a server evaluated key this starts again when the context changes.
+- What a store reads that has entries but not one valid feature (`[{}]`, say) is ignored, not taken as an empty set
+  that removes every feature.
+- A local YAML store created after FeatureHub has sent its features is ignored, with a warning: it removed every
+  feature not in the file. In read-only mode the same goes once the shared store's features have been loaded; the
+  file's replaced them until the shared store gave them again.
+- A feature whose version is not a number, `"5"` included, is invalid and skipped, and the other features are
+  applied. Text failed the whole update, and `"5"` was taken as 5.
+- The snapshot client never sends an `If-None-Match` header of the application's own: a `304` to the first request
+  left it with no features.
+- An `x-featurehub`, `If-None-Match` or `Last-Event-ID` header added by the HTTP client is never sent to Edge. This
+  covers an OKHttp interceptor in a subclass's client, and a filter on a Jersey `Client` given to the SDK or on
+  `makeEventSourceTarget`'s target. The SDK sends its own values when it has them. Before, such a default could
+  replace the context, ETag or event id.
+- The Jersey streaming client's error for an answer that is not an event stream no longer quotes its Content-Type,
+  which a server or proxy can fill with the URL.
+- The example todo servers (Jersey, Quarkus and Spring Boot) refuse to start with a server-evaluated API key. They
+  serve many users, and a server-evaluated key is for one user only, so they need a client-evaluated key.
+- A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
+  JavaScript reads two. This is now documented.
+- A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the
+  same version too, as FeatureHub sends it: the old key holds nothing, and listeners of both keys are told. A later
+  delete finds it by its id. After a full set renamed a feature, its delete was ignored and it kept being served.
+- A feature whose strategies alone change, at the same version, replaces the one held (in the snapshot store's copy
+  too), and listeners are told when the strategies or, with strategies, the id change, as a context's value can.
+- A late delete of a feature's old id no longer finds the feature made again with that key, however the old one went.
+- Features, deletes, failures and a stale environment that a request or connection for a server evaluated context's
+  earlier attributes brings are ignored once they have changed, as is a rejection that arrives just as they change.
+  An edge service you write yourself can do the same with a `FeatureReceiver` (`repository.receiverFor(header)`).
+- With polling and a client evaluated key, building several first contexts at once could hang for good: each
+  `build()` held a thread of the repository's pool waiting for the first request, which then had none to run on.
+  `build().get()` now waits in your own thread.
+- After `setRepository`, passive polling asks for a refresh when a feature is read, and usage plugins are told of
+  evaluations from the new repository.
+- A feature whose lock alone changes, at the same version, replaces the one held (in the snapshot store's copy too);
+  the change was ignored.
+- Passive polling: reading a feature that isn't held asks for a refresh too (at most once an interval), so a failed
+  first request is no longer the last, and a flag made since is seen. A refresh that fails, a custom `EdgeService` whose
+  `poll()` throws included, is logged and never fails the read.
+- Starting a configuration from several threads at once makes one connection, and none is made once it is closed.
+- Every request URL is built as every FeatureHub SDK builds it, so a CDN in front of Edge or your snapshot server
+  keeps one copy (featurehub-protocol.yaml `featurehub_edge.request_url`):
+  * Polling sends each API key encoded as JavaScript's `encodeURIComponent` does (`/` as `%2F`, `*` as it is). It
+    sent `/` unencoded. Streaming and the Test API still send the key in the path, as it is.
+  * The edge URL loses a `#fragment`, every `/` at its end and a `/features` path segment there.
+  * A query on the edge URL is sent as given, less empty parts and any parameter named `apiKey`, `contextSha`,
+    `sdk_version` or `xfeaturehub` (compared decoded and by case, where it was compared ignoring case and undecoded).
+    The Test API now drops those too. Tabs and line breaks in it are removed, and only letters, digits,
+    `- . _ ~ ! $ ( ) * + , ; = : @ / ? &` and a `%` that starts an escape are sent as they are: every other character
+    is encoded, a stray `%` as `%25`, by the SDK itself in every client.
+  * A snapshot request's context is sorted by name (`userkey` is no longer first) and encoded as
+    `encodeURIComponent` does with `'` as `%27` (a space is `%20`); attributes with no values are left out, and the
+    features URL's own query is treated as an edge URL's, also when no context is sent, and loses a `#fragment`.
+  * The Jersey clients made no request at all for a URL whose query had a character `java.net.URI` can't hold, such
+    as `{` or a stray `%`. Those are now encoded first.
+- With a server evaluated key, `build()` for a new context waits for that context's features for up to 10 seconds,
+  polling or streaming; features that arrive later are still used. Polling waited as long as the request took (up to
+  the 150 second read timeout), and a streaming connection lost and being retried let it finish before they arrived.
+  A `build()` overtaken by another waits for the newest context's features. Closing the config ends the wait, where
+  `build().get()` used to throw. Until the features arrive, readiness is `Stale` and a feature gives the value it had
+  before the change.
+- A server evaluated key is for one user: one config and one context. The README now says so, and that a server with
+  many users needs a client evaluated key.
+- A delete is matched by the feature's id when it has one, so a late delete of an old feature no longer removes one
+  made again with the same key.
+  `RedisSessionStore` matches a delete by key when the stored feature has no id.
+- An IP_ADDRESS strategy with EQUALS or INCLUDES skips an IPv6 or invalid value among its values, rather than not
+  matching at all. With one, NOT_EQUALS and EXCLUDES never match, as before.
+- After a streaming event whose features can't be read, no Last-Event-ID is sent until a full set arrives, so a
+  reconnection gets every feature again.
+- Polling a server evaluated key: asking again for a context whose request failed makes a new request, also with an
+  interval of 0.
+- `RedisSessionStore` refuses several API keys, and a refresh interval of 0 or less is a
+  `FeatureHubValidationException`. If Redis was out of reach when it started, what FeatureHub sent meanwhile is written
+  once Redis can be read. `readOnly` refuses an API key with no environment id.
+- A `RedisSessionStore` refresh that overlaps an update from FeatureHub no longer removes a feature that has just
+  arrived, or brings back one just deleted: `ClientFeatureRepository` applies updates one at a time, and the store
+  leaves its features out if FeatureHub has sent something they could undo. A refresh also keeps an update that was not
+  written because Redis was empty, or it couldn't be made into JSON, and a feature deleted while its own write was
+  failing stays deleted.
+- Rollout strategies follow version 2.1.0 of the rules: a date-time offset can be up to 23:59, and REGEX patterns are
+  read as JavaScript reads them (for example `\s`, `.`, `\b`, `[^]` and `{,2}`), with patterns JavaScript rejects never
+  matching.
+- `fhConfig.close()` closes the stores, listeners and interceptors registered with the config, and stops its
+  repository's threads. A repository given to `setRepository` is left for you to close.
+- `waitForReady` returns true when the connection has stopped for good but the features arrived (`Stale`), and false at
+  once when it failed without any. Health checks should accept `Stale` as well as `Ready`.
+- an empty edge URL or API key is a `FeatureHubValidationException`. A key with no environment id in it is accepted, for
+  Edge to reject, and it and a config with no API key have the environment id every SDK uses for them.
+- a stream waits 3 times as long to reconnect after a 5xx as after a network error. It is reported to the
+  `EdgeRetryService` as the new `EdgeConnectionState.SERVER_ERROR`, which your own implementation must handle.
+- a `FeatureListener` is also told when the feature's lock changes.
+
+Also:
+
+- each failed reconnect waits longer than the last, up to the maximum. The waits barely grew.
+- building contexts no longer makes a request each time when Edge sent no ETag, the last poll failed or the interval
+  is 0.
+- stores, readiness listeners and connection event listeners are told of changes in the order they happened.
+- `FEATUREHUB_POLLING_REQ_TIMEOUT` applies to a features URL, and headers changed after connecting are sent to it.
+- empty strings, lists and objects are kept in JSON features read from YAML or set through the Test API.
+- a feature with no `environmentId`, which a features URL may serve, can be read. Reading it threw a
+  `NullPointerException`.
+- polling makes one request at a time: a server evaluated context that changes during a poll is asked for once that has
+  finished, and only the last of several changes is.
+- going back to an earlier context with a features URL fetches its features. A `304` could leave readiness `Stale`.
+- a context value holding a comma is sent to a features URL as one value, rather than split into two.
+- a features URL can serve features whose ids are not UUIDs, as other SDKs' local YAML features are.
+- a feature with no `id` can be read, and a delete need only have the feature's `id`.
+- `.nan` and `.inf` in a YAML file are no value, rather than stopping every feature in it from loading.
+- a timeout or retry delay of more than 24 days is 24 days, rather than a negative number.
+- an invalid feature (no key, version or type) no longer stops snapshots being made.
+- a polling mode chosen again after `closeEdge()` is used. It polled once and stopped.
+- security fixes in dependencies: `common-jacksonv2` uses Jackson 2.21.10 and `common-jacksonv3` Jackson 3.1.10, and the
+  OpenTelemetry adapter is built against OpenTelemetry 1.69.1 (it uses the version your application provides).
+- with polling, a rejection (4xx) of a server evaluated context that has since changed no longer stops polling: the new
+  context is asked for. An answer for the old context can no longer make readiness `Ready` while the new one is on its
+  way.
+- closing the repository tells readiness listeners after any change they haven't yet been told, so the last they hear
+  is `NotReady`. A listener could hear `Ready` after it. `close` waits up to 2 seconds for a listener being told.
+- closing a Jersey `RestClient` or `SnapshotClient` closes the JAX-RS client it made, which was left open with its
+  connections. If you override `RestClient.makeClient`, a `FeatureServiceImpl` it returns now has its client closed too.
+- closing an OKHttp `SnapshotClient` no longer shuts down an `OkHttpClient` you gave it.
+- active polling polls once per interval. Once a context had been built it polled twice, for as long as it ran.
+- the Jersey 2 client's jar no longer contains its own, older copies of the feature models. Whichever jar came first on
+  the classpath won, so an application could fail with a `NoSuchMethodError` on one machine and not on another.
+- the `X-SDK` header names the client that sent the request. It named whichever client was used first in the JVM, so
+  e.g. a streaming client was reported as the REST one if both were used.
+- the `x-featurehub` header and `contextSha` are built exactly as the FeatureHub protocol specifies, so every SDK sends the same values for the same context: keys and values are encoded as JavaScript's `encodeURIComponent` does (a space is `%20`, no longer `+`), and attributes with no value are left out. Edge decodes both forms, so feature evaluation is unchanged; a CDN in front of Edge sees each context's cache key change once.
+
 === 5.0 (core), 4.x (clients) 
 - addition of the environmentId and strategyId (if any) for features from the usage API
 - simplificiation of the polling active/rest so it is more testable, common functionality removed from RestApi clients in each supported platform to make them easier to implement. This is a breaking change in the client/core contract so we have bumped the version. 

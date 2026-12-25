@@ -23,14 +23,14 @@ public class TestApiResult {
    * update was accepted but not actioned because feature is already in that state
    */
   public boolean isNotChanged() {
-    return code == 200 || code == 202;
+    return code == 202;
   }
 
   /**
-   * update was accepted and actioned
+   * update was accepted and actioned (Edge answers 200; its API definition says 201, and both mean the same)
    */
   public boolean isChanged() {
-    return code == 201;
+    return code == 200 || code == 201;
   }
 
   /**
