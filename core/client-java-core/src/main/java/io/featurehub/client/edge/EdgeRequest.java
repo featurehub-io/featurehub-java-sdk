@@ -124,6 +124,23 @@ public final class EdgeRequest {
     return headers;
   }
 
+  /**
+   * Of the headers the SDK is sending, its protocol headers (x-featurehub, If-None-Match and Last-Event-ID). The
+   * clients set these over any the application's HTTP client adds by default, and remove any it adds that the SDK is
+   * not sending (featurehub_edge.extra_headers.client_defaults).
+   */
+  public static @NotNull Map<String, String> protocolHeaders(@NotNull Map<String, String> headers) {
+    final Map<String, String> own = new LinkedHashMap<>();
+
+    headers.forEach((name, value) -> {
+      if (name != null && value != null && isProtocolHeader(name)) {
+        own.put(name, value);
+      }
+    });
+
+    return Collections.unmodifiableMap(own);
+  }
+
   public static boolean isProtocolHeader(@NotNull String name) {
     return PROTOCOL_HEADERS.contains(name.toLowerCase(Locale.ROOT));
   }

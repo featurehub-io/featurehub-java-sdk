@@ -45,7 +45,7 @@ public class RestClient implements EdgeService {
 
     this.repository = repository;
     this.config = config;
-    this.client = buildOkHttpClient(edgeRetryService);
+    this.client = ProtocolHeaders.last(buildOkHttpClient(edgeRetryService));
     this.polling = new EdgePolling(repository, config, EdgePolling.configuredInterval(config, timeoutInSeconds),
       SdkVersion.sdkVersionHeader("Java-OKHTTP"));
   }
@@ -102,6 +102,7 @@ public class RestClient implements EdgeService {
     }
 
     request.headers.forEach(reqBuilder::header);
+    ProtocolHeaders.mark(reqBuilder, request.headers);
 
     final CompletableFuture<Readiness> change = new CompletableFuture<>();
 

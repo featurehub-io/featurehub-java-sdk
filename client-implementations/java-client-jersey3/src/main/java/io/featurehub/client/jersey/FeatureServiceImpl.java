@@ -17,9 +17,10 @@ public class FeatureServiceImpl implements FeatureService {
   }
 
   private Invocation.Builder request(@NotNull String url, @NotNull Map<String, String> headers) {
-    final Invocation.Builder builder = client.target(URI.create(url)).request();
+    final Invocation.Builder builder = ProtocolHeadersFilter.last(client.target(URI.create(url))).request();
     headers.forEach(builder::header);
-    return builder;
+    // the Client may be the application's, with default headers of its own
+    return ProtocolHeadersFilter.mark(builder, headers);
   }
 
   @Override

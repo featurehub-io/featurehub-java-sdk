@@ -82,6 +82,10 @@ Changed behaviour:
   applied. Text failed the whole update, and `"5"` was taken as 5.
 - The snapshot client never sends an `If-None-Match` header of the application's own: a `304` to the first request
   left it with no features.
+- An `x-featurehub`, `If-None-Match` or `Last-Event-ID` header added by the HTTP client is never sent to Edge. This
+  covers an OKHttp interceptor in a subclass's client, and a filter on a Jersey `Client` given to the SDK or on
+  `makeEventSourceTarget`'s target. The SDK sends its own values when it has them. Before, such a default could
+  replace the context, ETag or event id.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

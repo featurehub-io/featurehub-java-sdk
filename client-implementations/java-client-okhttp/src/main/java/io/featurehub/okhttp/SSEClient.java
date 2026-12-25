@@ -65,10 +65,14 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
       }
 
       try {
-        for (java.util.Map.Entry<String, String> header :
-            streamingHeaders(connection, SdkVersion.sdkVersionHeader("Java-OKHTTP-SSE")).entrySet()) {
+        final java.util.Map<String, String> headers =
+          streamingHeaders(connection, SdkVersion.sdkVersionHeader("Java-OKHTTP-SSE"));
+
+        for (java.util.Map.Entry<String, String> header : headers.entrySet()) {
           reqBuilder = reqBuilder.header(header.getKey(), header.getValue());
         }
+
+        ProtocolHeaders.mark(reqBuilder, headers);
       } catch (IllegalArgumentException e) {
         // okhttp won't send this context's header (e.g. an attribute name it can't put in a header). Retrying won't
         // fix it, but another context may well connect, so we don't give up for good.
@@ -178,6 +182,8 @@ public class SSEClient extends StreamingEdgeService<EventSource> {
         client = withTimeouts(
           buildOkHttpClientBuilder(retryer)
                 .addInterceptor(SSEClient::noContentTypeIsTheStream)
+                // after any the subclass added, so the protocol headers are the SDK's own
+                .addNetworkInterceptor(new ProtocolHeaders())
                 .eventListener(
                     new EventListener() {
                       @Override
