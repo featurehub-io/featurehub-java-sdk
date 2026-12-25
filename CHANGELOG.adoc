@@ -57,6 +57,14 @@ Changed behaviour:
   FeatureHub's next full set arrives; it was ignored until its version passed the old one's. A set holding a key twice
   (several API keys) takes the highest version. In read-only mode the store's set replaces what is held, whatever the
   versions.
+- A server evaluated key is for one user: `build()` refuses a context with another user key, or one that signs the
+  user in or out. Its future fails with an `AnotherUserException`, no request is made and the context goes back to
+  what it was. Close the config and create a new one for another user. `init()` connects without saying who the user
+  is, so the user key set after it is the user's.
+- After a change of context, the first full set replaces everything held whatever its versions, and until it arrives a
+  single feature or a delete changes nothing (stores are still told). A full set whose listener changes the context is
+  the previous context's: readiness stays `Stale` until the new context's arrives.
+- After a context changes and changes back, what a request for the first one brings is still ignored.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the
   same version too, as FeatureHub sends it: the old key holds nothing, and listeners of both keys are told. A later
   delete finds it by its id. After a full set renamed a feature, its delete was ignored and it kept being served.

@@ -50,10 +50,10 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("features") >> SSEResultState.FEATURES
       def future = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", future).connection
-      tracker.attach(connection, "fred")
+      def connection = tracker.contextChange("plan=free,userkey=ling", future).connection
+      tracker.attach(connection, "free")
     expect:
-      connection.header == "userkey=fred"
+      connection.header == "plan=free,userkey=ling"
       !future.done
     when:
       tracker.process(connection, reconnector, "features", "1", "data")
@@ -64,14 +64,14 @@ class StreamingConnectionTrackerSpec extends Specification {
   def "a changed server evaluated context replaces the old connection, whose events are then ignored"() {
     given:
       config.isServerEvaluation() >> true
-      def old = tracker.contextChange("userkey=fred", new CompletableFuture<Readiness>()).connection
-      tracker.attach(old, "fred")
+      def old = tracker.contextChange("plan=free,userkey=ling", new CompletableFuture<Readiness>()).connection
+      tracker.attach(old, "free")
     when:
-      def change = tracker.contextChange("userkey=mary", new CompletableFuture<Readiness>())
+      def change = tracker.contextChange("plan=paid,userkey=ling", new CompletableFuture<Readiness>())
       tracker.process(old, reconnector, "features", "1", "data")
     then:
-      change.previous == "fred"
-      change.connection.header == "userkey=mary"
+      change.previous == "free"
+      change.connection.header == "plan=paid,userkey=ling"
       !tracker.isCurrent(old)
       0 * retryer.fromValue(_)
       !tracker.connectionLost(old, 0, reconnector)
@@ -129,7 +129,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       repository.getReadiness() >> { readiness }
       repository.notify(SSEResultState.FAILURE, "streaming") >> { readiness = Readiness.Failed }
       def future = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", future).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", future).connection
     when:
       tracker.connectionLost(connection, 404, reconnector)
     then:
@@ -142,7 +142,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("failure") >> SSEResultState.FAILURE
       def future = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", future).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", future).connection
     when:
       tracker.process(connection, reconnector, "failure", null, null)
     then:
@@ -154,10 +154,10 @@ class StreamingConnectionTrackerSpec extends Specification {
   def "a server evaluated context change during a backoff connects straight away and cancels the retryer's reconnect"() {
     given:
       config.isServerEvaluation() >> true
-      def connection = tracker.contextChange("userkey=fred", new CompletableFuture<Readiness>()).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", new CompletableFuture<Readiness>()).connection
       tracker.connectionLost(connection, 0, reconnector)
     when:
-      def change = tracker.contextChange("userkey=mary", new CompletableFuture<Readiness>())
+      def change = tracker.contextChange("plan=paid,userkey=ling", new CompletableFuture<Readiness>())
     then:
       change.connection != null
       1 * retryer.cancelReconnects()
@@ -168,7 +168,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       repository.getReadiness() >> Readiness.NotReady
       def future = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", future).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", future).connection
     when:
       tracker.abandon(connection)
     then:
@@ -195,6 +195,21 @@ class StreamingConnectionTrackerSpec extends Specification {
       tracker.connectionLost(connection, 0, reconnector)
     then:
       tracker.claim(true).lastEventId == "2"
+  }
+
+  def "new-context-single-update: after the user's plan changes, a single feature's id is not resumed from before the new plan's full set"() {
+    given:
+      config.isServerEvaluation() >> true
+      retryer.fromValue("features") >> SSEResultState.FEATURES
+      retryer.fromValue("feature") >> SSEResultState.FEATURE
+      def free = tracker.contextChange("plan=free,userkey=ling", new CompletableFuture<Readiness>()).connection
+      tracker.process(free, reconnector, "features", "1", "data")
+      def paid = tracker.contextChange("plan=paid,userkey=ling", new CompletableFuture<Readiness>()).connection
+    when:
+      tracker.process(paid, reconnector, "feature", "5", "data")
+      tracker.connectionLost(paid, 0, reconnector)
+    then:
+      tracker.claim(true).lastEventId == null
   }
 
   def "streaming-unreadable-event: after a #type event that can't be read no event id is kept, a later one's neither, until a full set"() {
@@ -326,7 +341,7 @@ class StreamingConnectionTrackerSpec extends Specification {
     given:
       config.isServerEvaluation() >> true
       resumedConnection()
-      def connection = tracker.contextChange("userkey=fred", new CompletableFuture<Readiness>()).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", new CompletableFuture<Readiness>()).connection
       connection.opened()
     when:
       tracker.connectionLost(connection, 0, reconnector)
@@ -339,11 +354,11 @@ class StreamingConnectionTrackerSpec extends Specification {
   def "the reconnect for a lost connection is queued in the same step as it is released, so a context change can't cancel it before it exists"() {
     given: "a context change that tries to run while the lost connection's reconnect is being queued"
       config.isServerEvaluation() >> true
-      def connection = tracker.contextChange("userkey=fred", new CompletableFuture<Readiness>()).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", new CompletableFuture<Readiness>()).connection
       Thread changer = null
       def order = Collections.synchronizedList([])
       retryer.edgeResult(EdgeConnectionState.CONNECTION_FAILURE, reconnector) >> {
-        changer = Thread.start { tracker.contextChange("userkey=mary", new CompletableFuture<Readiness>()) }
+        changer = Thread.start { tracker.contextChange("plan=paid,userkey=ling", new CompletableFuture<Readiness>()) }
         changer.join(200) // can't complete while the reconnect is still being queued
         order.add("queued")
       }
@@ -358,9 +373,9 @@ class StreamingConnectionTrackerSpec extends Specification {
   def "a failure event from a connection a context change has replaced doesn't stop the retryer or mark us failed"() {
     given: "the old context's connection has started applying a failure event when the context changes"
       config.isServerEvaluation() >> true
-      def old = tracker.contextChange("userkey=fred", new CompletableFuture<Readiness>()).connection
+      def old = tracker.contextChange("plan=free,userkey=ling", new CompletableFuture<Readiness>()).connection
       retryer.fromValue("failure") >> {
-        tracker.contextChange("userkey=mary", new CompletableFuture<Readiness>())
+        tracker.contextChange("plan=paid,userkey=ling", new CompletableFuture<Readiness>())
         SSEResultState.FAILURE
       }
     when:
@@ -375,7 +390,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("features") >> SSEResultState.FEATURES
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       tracker.process(connection, reconnector, "features", "7", null)
       tracker.connectionLost(connection, 0, reconnector)
@@ -391,7 +406,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("features") >> SSEResultState.FEATURES
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       tracker.process(connection, reconnector, "features", "7", null)
     then:
@@ -401,9 +416,9 @@ class StreamingConnectionTrackerSpec extends Specification {
   def "a config event from a connection a context change has replaced doesn't reach the retryer"() {
     given: "the old context's connection has started applying a config event when the context changes"
       config.isServerEvaluation() >> true
-      def old = tracker.contextChange("userkey=fred", new CompletableFuture<Readiness>()).connection
+      def old = tracker.contextChange("plan=free,userkey=ling", new CompletableFuture<Readiness>()).connection
       retryer.fromValue("config") >> {
-        tracker.contextChange("userkey=mary", new CompletableFuture<Readiness>())
+        tracker.contextChange("plan=paid,userkey=ling", new CompletableFuture<Readiness>())
         SSEResultState.CONFIG
       }
     when:
@@ -417,7 +432,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("config") >> SSEResultState.CONFIG
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       tracker.process(connection, reconnector, "config", null, null)
     then:
@@ -430,7 +445,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("bye") >> SSEResultState.BYE
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       tracker.process(connection, reconnector, "bye", null, null)
     then:
@@ -449,7 +464,7 @@ class StreamingConnectionTrackerSpec extends Specification {
     when:
       def later = tracker.claim(false)
       def change = new CompletableFuture<Readiness>()
-      def todo = tracker.contextChange("userkey=fred", change)
+      def todo = tracker.contextChange("plan=free,userkey=ling", change)
     then:
       later == null
       todo.connection == null
@@ -472,7 +487,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("features") >> SSEResultState.FEATURES
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       tracker.process(connection, reconnector, "features", "7", "")
     then:
@@ -486,7 +501,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       retryer.fromValue("features") >> SSEResultState.FEATURES
       retryer.convertSSEState(*_) >> { throw new RuntimeException("JSON failed") }
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       tracker.process(connection, reconnector, "features", "7", "bad-data")
     then:
@@ -501,7 +516,7 @@ class StreamingConnectionTrackerSpec extends Specification {
     given:
       config.isServerEvaluation() >> true
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
       retryer.edgeResult(_, _) >> { throw new java.util.concurrent.RejectedExecutionException("shut down") }
     when:
       def lost = tracker.connectionLost(connection, 0, reconnector)
@@ -527,7 +542,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       config.isServerEvaluation() >> true
       retryer.fromValue("failure") >> SSEResultState.FAILURE
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       tracker.process(connection, reconnector, "failure", "5", null)
       tracker.connectionLost(connection, 0, reconnector)
@@ -694,7 +709,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       retryer.fromValue("features") >> SSEResultState.FEATURES
       retryer.convertSSEState(*_) >> { throw new StackOverflowError() }
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       def keep = tracker.process(connection, reconnector, "features", "1", "data")
     then:
@@ -714,7 +729,7 @@ class StreamingConnectionTrackerSpec extends Specification {
       retryer.convertSSEState(*_) >> { throw new NoSuchMethodError("jackson") }
       repository.getReadiness() >> Readiness.NotReady
       def waiting = new CompletableFuture<Readiness>()
-      def connection = tracker.contextChange("userkey=fred", waiting).connection
+      def connection = tracker.contextChange("plan=free,userkey=ling", waiting).connection
     when:
       def keep = tracker.process(connection, reconnector, "features", "1", "data")
     then:

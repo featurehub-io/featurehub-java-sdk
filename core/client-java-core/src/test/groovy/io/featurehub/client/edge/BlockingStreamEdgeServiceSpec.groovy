@@ -79,7 +79,7 @@ class BlockingStreamEdgeServiceSpec extends Specification {
       open = { h, l -> stream([new BlockingStreamEdgeService.Event("features", "1", "data")]) }
       def edge = service()
     when:
-      def future = edge.contextChange("userkey=fred", "1")
+      def future = edge.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.convertSSEState(SSEResultState.FEATURES, "data", repository, _)
@@ -91,7 +91,7 @@ class BlockingStreamEdgeServiceSpec extends Specification {
       open = { h, l -> throw new RuntimeException(status.toString()) }
       def edge = service()
     when:
-      edge.contextChange("userkey=fred", "1")
+      edge.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(state, edge)
@@ -106,9 +106,9 @@ class BlockingStreamEdgeServiceSpec extends Specification {
     given: "connections for several contexts, still connecting"
       open = { h, l -> stream([]) }
       def edge = service()
-      edge.contextChange("userkey=fred", "1")
-      edge.contextChange("userkey=mary", "2")
-      edge.contextChange("userkey=sue", "3")
+      edge.contextChange("plan=free,userkey=ling", "1")
+      edge.contextChange("plan=paid,userkey=ling", "2")
+      edge.contextChange("plan=trial,userkey=ling", "3")
     when:
       edge.close()
     then:
@@ -121,9 +121,9 @@ class BlockingStreamEdgeServiceSpec extends Specification {
     given:
       open = { h, l -> stream([]) }
       def edge = service()
-      edge.contextChange("userkey=fred", "1")
+      edge.contextChange("plan=free,userkey=ling", "1")
       tasks[0].isDone() >> true
-      edge.contextChange("userkey=mary", "2")
+      edge.contextChange("plan=paid,userkey=ling", "2")
     when:
       edge.close()
     then:
@@ -177,7 +177,7 @@ class BlockingStreamEdgeServiceSpec extends Specification {
       }
       def edge = service()
     when:
-      edge.contextChange("userkey=fred", "1")
+      edge.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "it is read once and reported lost"
       reads == 1
@@ -201,7 +201,7 @@ class BlockingStreamEdgeServiceSpec extends Specification {
       }
       def edge = service()
     when:
-      def future = edge.contextChange("userkey=fred", "1")
+      def future = edge.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       reads == 1
@@ -214,7 +214,7 @@ class BlockingStreamEdgeServiceSpec extends Specification {
       open = { h, l -> throw new NoClassDefFoundError("wrong library") }
       def edge = service()
     when:
-      edge.contextChange("userkey=fred", "1")
+      edge.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       edge.stopped

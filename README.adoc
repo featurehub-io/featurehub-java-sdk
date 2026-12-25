@@ -152,9 +152,19 @@ With *Client Evaluated* keys and streaming, `init()` (and building any `ClientCo
 not wait for features to arrive, as every context is evaluated locally against the same repository. Use `waitForReady()`, a
 readiness listener or `getReadiness()` if you need to know when features have arrived.
 
-If you are using *Server Evaluated* keys, you do not want to call `init()`. You need to create your first
-`ClientContext` (see below) and call `build()` - which will trigger a connection, passing all the requisite
-data to the FeatureHub server for evaluation.
+If you are using *Server Evaluated* keys, you do not want to call `init()`. Create your first `ClientContext` (see
+below), set all of the user's attributes, then call `build()`: it makes the connection, and its first request already
+has the user's context, so it is the only one. `init()` is for client evaluated keys, or for when there is no user
+yet: it connects with no context, and the user key you set afterwards is then the user's.
+
+[source,java]
+----
+FeatureHubConfig fhConfig = new EdgeFeatureHubConfig(edgeUrl, serverEvalApiKey).streaming();
+ClientContext context = fhConfig.newContext()
+  .userKey("user-123")
+  .country(StrategyAttributeCountryName.NewZealand)
+  .build().get();
+----
 
 A server evaluated key is for one user: one `FeatureHubConfig` and one context, never more. A server that handles
 requests for many users must use a client evaluated key, with a context for each. If another user signs in, close
@@ -553,7 +563,14 @@ newest context's features. Closing the config completes it at once. Until the fe
 and a feature gives the value it had before the change. If the request fails, it stays that way.
 
 Changing the context changes the attributes of the one user the key is for (see <<How FeatureHub's Java SDK works>>):
-it is not a way to switch from one user to another.
+it is not a way to switch from one user to another. A context with another user key, or one that signs the user in
+or out (sets a user key when the first context had none, or removes it), is refused: its future fails with an
+`AnotherUserException`, no request is made, and the context goes back to what it was. So set the user key before
+the first `build()`. A context built with no attributes at all is an anonymous user's.
+
+Until the changed context's features arrive, a single feature update or delete from FeatureHub is not applied, and the
+features from before the change are still served: the new context's full set replaces them all, whatever their
+versions.
 
 .Server Evaluated API Key - ensuring the repository is updated
 [source,java]

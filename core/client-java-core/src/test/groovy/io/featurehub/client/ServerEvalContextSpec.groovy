@@ -20,12 +20,13 @@ class ServerEvalContextSpec extends Specification {
       def scc = new ServerEvalFeatureContext(repo, edge)
     when: "i attempt to build"
       scc.build().get();
-      scc.userKey("fred").build().get()
+      // one anonymous user, whose own plan changes (signing in or out would be refused: one_user_enforced)
+      scc.attr('plan', 'paid').build().get()
       scc.clear().build().get()
     then: ""
       2 * repo.contextChanging()
       // recorded before the edge is told, so an answer for the old context is ignored (transport.context_of_features)
-      1 * repo.currentContext('userkey=fred')
+      1 * repo.currentContext('plan=paid')
       1 * repo.currentContext(null)
       2 * edge.contextChanging(_, _)
       3 * edge.contextAttributes(_)
@@ -36,7 +37,7 @@ class ServerEvalContextSpec extends Specification {
         future.complete(scc)
         return future
       }
-      1 * edge.contextChange("userkey=fred", '6a1d1fa42d1c1917552a255a940792205cb62cc2efd6613ab5a3f75d0038518b') >> {
+      1 * edge.contextChange('plan=paid', FeatureStateUtils.contextSha('plan=paid')) >> {
         return CompletableFuture.completedFuture(scc)
       }
       3 * repo.execute { Runnable cmd -> cmd.run() }

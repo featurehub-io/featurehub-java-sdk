@@ -45,6 +45,8 @@ public class StreamingConnectionTracker<S> {
   private final LongSupplier shortConnectionMs;
   @Nullable private Connection<S> current;
   @Nullable private String header;
+  // the repository's count of context changes for header (transport.context_of_features). Guarded by lock
+  private long repositoryContext;
   @NotNull private String contextSha = "0";
   // short connections in a row, and whether we have warned about them since the last connection that wasn't short
   private int consecutiveShort;
@@ -75,6 +77,8 @@ public class StreamingConnectionTracker<S> {
     @Nullable private final String header;
     @NotNull private final String contextSha;
     @Nullable private final String lastEventId;
+    // the change of context it is for, as the repository counts them
+    private final long context;
     @Nullable private volatile S source;
     // claimed just before its request is made, so this is when the short-connection threshold starts
     private final long requestedAt = System.nanoTime();
@@ -87,6 +91,11 @@ public class StreamingConnectionTracker<S> {
     private volatile boolean reportedWorking;
 
     Connection(@Nullable String header, @NotNull String contextSha, @Nullable String lastEventId) {
+      this(header, contextSha, lastEventId, 0);
+    }
+
+    Connection(@Nullable String header, @NotNull String contextSha, @Nullable String lastEventId, long context) {
+      this.context = context;
       this.header = header;
       this.contextSha = contextSha;
       this.lastEventId = lastEventId;
@@ -224,7 +233,7 @@ public class StreamingConnectionTracker<S> {
     // only resume if this context's features have arrived. If they haven't, a server that thinks we are up to date
     // sends nothing at all, and callers would wait for features that never come. Being told we can't have them (a
     // failure) doesn't count.
-    current = new Connection<>(header, contextSha, receivedFeatures ? lastEventId : null);
+    current = new Connection<>(header, contextSha, receivedFeatures ? lastEventId : null, repositoryContext);
     retryPending = false;
 
     return current;
@@ -305,7 +314,7 @@ public class StreamingConnectionTracker<S> {
         // must not stop the new one's connection (providers.context_change.requests.superseded).
         final boolean[] told = {false};
 
-        repository.applyForContext(connection.getHeader(), () -> {
+        repository.applyForContext(connection.context, () -> {
           if (tellRetryer(connection, EdgeConnectionState.API_KEY_NOT_FOUND, reconnector)) {
             told[0] = true;
             // a failure need not carry any data, it still has to be recorded
@@ -321,7 +330,7 @@ public class StreamingConnectionTracker<S> {
           // stops the retryer, so like a failure only if we are still current, and for the repository's context
           final boolean[] stale = {false};
 
-          repository.applyForContext(connection.getHeader(), () -> {
+          repository.applyForContext(connection.context, () -> {
             synchronized (lock) {
               if (current != connection) {
                 return;
@@ -339,7 +348,7 @@ public class StreamingConnectionTracker<S> {
           // the client drops the connection
           return !stale[0];
         }
-      } else if (!repository.applyForContext(connection.getHeader(),
+      } else if (!repository.applyForContext(connection.context,
           () -> retryer.convertSSEState(state, data, repository, config.getEnvironmentId()))) {
         // the context changed after we checked the connection was current: this is the old context's
         // (transport.context_of_features)
@@ -478,7 +487,7 @@ public class StreamingConnectionTracker<S> {
    * @return false if the connection had already been replaced or closed, so nothing was done
    */
   public boolean connectionLost(@NotNull Connection<S> connection, int status, @NotNull EdgeReconnector reconnector) {
-    if (EdgeStatus.requestsArePointless(status) && !repository.applyForContext(connection.getHeader(), () -> { })) {
+    if (EdgeStatus.requestsArePointless(status) && !repository.applyForContext(connection.context, () -> { })) {
       // a rejection of a context the repository has already moved on from: we are about to be told of the change,
       // which replaces this connection. It must not stop the new context's (providers.context_change.requests)
       log.trace("[featurehub-sdk] ignoring a rejection ({}) of a context that has since changed", status);
@@ -676,17 +685,22 @@ public class StreamingConnectionTracker<S> {
     boolean contextChanged = false;
     final Connection<S> connection;
     final boolean waiting;
+    long context = -1;
 
     if (serverEvaluated) {
       // before the old connection is replaced, so nothing it brings from now on is applied (transport.context_of_features).
       // Not holding our lock: applying an event takes the repository's, then ours.
-      repository.currentContext(newHeader);
+      context = repository.currentContext(newHeader);
     }
 
     // done in one step, so a reconnect can't claim the connection between us dropping the old context's connection
     // and deciding whether to wait for the new one (and so tell the caller we are ready before any of its features
     // have arrived)
     synchronized (lock) {
+      if (context >= 0) {
+        repositoryContext = context;
+      }
+
       if (serverEvaluated && !closed && !retryer.isStopped() && !Objects.equals(newHeader, header)) {
         contextChanged = true;
         header = newHeader;

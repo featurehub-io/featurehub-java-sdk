@@ -82,11 +82,11 @@ class EdgePollingSpec extends Specification {
     then:
       first.headers == ['X-Gateway': 'chago', 'X-SDK': 'Java-Test']
     when: "there is a context and an ETag"
-      p.contextChange('userkey=ling', 'sha1')
+      p.contextChange('plan=free,userkey=ling', 'sha1')
       p.response(p.request(), 200, '"etag-orm"', "[${env('e1')}]")
       def second = p.request()
     then:
-      second.headers == ['X-Gateway': 'chago', 'x-featurehub': 'userkey=ling', 'If-None-Match': '"etag-orm"', 'X-SDK': 'Java-Test']
+      second.headers == ['X-Gateway': 'chago', 'x-featurehub': 'plan=free,userkey=ling', 'If-None-Match': '"etag-orm"', 'X-SDK': 'Java-Test']
   }
 
   def "edge-polling-several-environments: every environment's features arrive in one full set"() {
@@ -136,7 +136,7 @@ class EdgePollingSpec extends Specification {
       def p = polling()
       p.response(p.request(), 200, '"etag-ling"', "[${env('e1')}]")
     when:
-      p.contextChange('userkey=orm', 'sha-orm')
+      p.contextChange('plan=paid,userkey=ling', 'sha-paid')
     then:
       !p.request().headers.containsKey('If-None-Match')
   }
@@ -146,7 +146,7 @@ class EdgePollingSpec extends Specification {
       def p = polling()
       def inFlight = p.request()
     when:
-      p.contextChange('userkey=orm', 'sha-orm')
+      p.contextChange('plan=paid,userkey=ling', 'sha-paid')
       p.response(inFlight, 200, '"etag-old-context"', "[${env('e1', "[${feature('ling')}]")}]")
     then:
       p.etag == null
@@ -156,10 +156,10 @@ class EdgePollingSpec extends Specification {
   def "the same context again keeps the ETag"() {
     given:
       def p = polling()
-      p.contextChange('userkey=orm', 'sha-orm')
+      p.contextChange('plan=paid,userkey=ling', 'sha-paid')
       p.response(p.request(), 200, '"etag-orm"', "[${env('e1')}]")
     when:
-      p.contextChange('userkey=orm', 'sha-orm')
+      p.contextChange('plan=paid,userkey=ling', 'sha-paid')
     then:
       p.etag == '"etag-orm"'
   }
@@ -277,12 +277,12 @@ class EdgePollingSpec extends Specification {
   def "needsContextChange: a server evaluated key needs one when the context differs"() {
     given:
       def p = polling()
-      p.contextChange('userkey=ling', 'sha-ling')
+      p.contextChange('plan=free,userkey=ling', 'sha-ling')
       p.request()
       repo.getReadiness() >> Readiness.Ready
     expect:
-      !p.needsContextChange('userkey=ling', 'sha-ling')
-      p.needsContextChange('userkey=orm', 'sha-orm')
+      !p.needsContextChange('plan=free,userkey=ling', 'sha-ling')
+      p.needsContextChange('plan=paid,userkey=ling', 'sha-paid')
   }
 
   def "needsContextChange: a client evaluated key never needs one once it has features"() {
@@ -292,7 +292,7 @@ class EdgePollingSpec extends Specification {
       p.request()
       repo.getReadiness() >> Readiness.Ready
     expect:
-      !p.needsContextChange('userkey=orm', 'sha-orm')
+      !p.needsContextChange('plan=paid,userkey=ling', 'sha-paid')
   }
 
   def "once closed no request is made"() {
@@ -309,15 +309,15 @@ class EdgePollingSpec extends Specification {
   def "a #status for a context that has since changed neither stops polling nor fails: the new context is asked for"() {
     given:
       def p = polling()
-      p.contextChange('userkey=ling', 'sha-ling')
+      p.contextChange('plan=free,userkey=ling', 'sha-ling')
       def inFlight = p.request()
     when:
-      p.contextChange('userkey=orm', 'sha-orm')
+      p.contextChange('plan=paid,userkey=ling', 'sha-paid')
       p.response(inFlight, status, null, null)
     then:
       0 * repo.notify(*_)
       !p.stopped
-      p.request().url.contains('contextSha=sha-orm')
+      p.request().url.contains('contextSha=sha-paid')
     where:
       status << [400, 403]
   }
@@ -333,7 +333,7 @@ class EdgePollingSpec extends Specification {
       }
       applying.await(5, java.util.concurrent.TimeUnit.SECONDS)
     when: "a context change starts while the features are being applied"
-      def change = java.util.concurrent.CompletableFuture.runAsync { p.contextChange('userkey=orm', 'sha-orm') }
+      def change = java.util.concurrent.CompletableFuture.runAsync { p.contextChange('plan=paid,userkey=ling', 'sha-paid') }
       Thread.sleep(200)
     then: "it waits for them"
       !change.done

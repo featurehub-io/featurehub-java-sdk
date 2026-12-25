@@ -249,11 +249,11 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     when:
       service.poll()
       requests.firstStarted.await(5, TimeUnit.SECONDS)
-      def changes = ['ling', 'orm', 'fiona'].collect { service.contextChange("userkey=$it", "sha-$it") }
+      def changes = ['free', 'paid', 'family'].collect { service.contextChange("plan=$it,userkey=ling", "sha-$it") }
       requests.release.countDown()
       changes*.get(5, TimeUnit.SECONDS)
     then:
-      requests.made == ['poll', 'userkey=fiona']
+      requests.made == ['poll', 'plan=family,userkey=ling']
       requests.most.get() == 1
   }
 
@@ -264,7 +264,7 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     when:
       service.poll()
       requests.firstStarted.await(5, TimeUnit.SECONDS)
-      def change = service.contextChange('userkey=ling', 'sha-ling')
+      def change = service.contextChange('plan=free,userkey=ling', 'sha-free')
       def waiter = executor.submit({ change.get(5, TimeUnit.SECONDS) } as java.util.concurrent.Callable)
       requests.release.countDown()
     then:
@@ -287,7 +287,7 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     when:
       service.poll()
       started.await(5, TimeUnit.SECONDS)
-      def change = service.contextChange('userkey=ling', 'sha-ling')
+      def change = service.contextChange('plan=free,userkey=ling', 'sha-free')
       release.countDown()
       change.get(5, TimeUnit.SECONDS)
     then:
@@ -297,13 +297,13 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
   def "going back to the context already held withdraws the change that was waiting"() {
     given:
       def requests = recorded()
-      inner.needsContextChange('userkey=ling', _) >> false
-      inner.needsContextChange('userkey=orm', _) >> true
+      inner.needsContextChange('plan=free,userkey=ling', _) >> false
+      inner.needsContextChange('plan=paid,userkey=ling', _) >> true
     when:
       def poll = service.poll()
       requests.firstStarted.await(5, TimeUnit.SECONDS)
-      def change = service.contextChange('userkey=orm', 'sha-orm')
-      service.contextChange('userkey=ling', 'sha-ling')
+      def change = service.contextChange('plan=paid,userkey=ling', 'sha-paid')
+      service.contextChange('plan=free,userkey=ling', 'sha-free')
       requests.release.countDown()
       poll.get(5, TimeUnit.SECONDS)
       change.get(5, TimeUnit.SECONDS)

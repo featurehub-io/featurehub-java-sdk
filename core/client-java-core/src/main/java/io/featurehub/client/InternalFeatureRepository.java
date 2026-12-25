@@ -95,19 +95,24 @@ public interface InternalFeatureRepository extends FeatureRepository {
   /**
    * The context the SDK now asks for (its x-featurehub header, null for none), recorded before any transport is told of
    * it. From then on {@link #applyForContext} applies only what belongs to it (featurehub-protocol.yaml
-   * transport.context_of_features).
+   * transport.context_of_features). Each change counts on its own: after a change from a to b and back to a, what was
+   * asked for the first a is still for an earlier context (changed_back). Recording the context already recorded is
+   * not a change.
+   *
+   * @return the change of context it now is, to give to {@link #applyForContext}
    */
-  default void currentContext(@Nullable String contextHeader) {
+  default long currentContext(@Nullable String contextHeader) {
+    return 0;
   }
 
   /**
-   * Runs apply, which notifies this repository, only if contextHeader is the context recorded by
-   * {@link #currentContext}. The check and applying are one step: the context can't change in between. Listeners are
-   * told once it is done.
+   * Runs apply, which notifies this repository, only if context is still the change of context
+   * {@link #currentContext} returned. The check and applying are one step: the context can't change in between.
+   * Listeners are told once it is done.
    *
    * @return false if the context has moved on, so nothing was applied
    */
-  default boolean applyForContext(@Nullable String contextHeader, @NotNull Runnable apply) {
+  default boolean applyForContext(long context, @NotNull Runnable apply) {
     apply.run();
     return true;
   }
@@ -118,7 +123,7 @@ public interface InternalFeatureRepository extends FeatureRepository {
    * (featurehub-protocol.yaml transport.context_of_features).
    */
   default @NotNull FeatureReceiver receiverFor(@Nullable String contextHeader) {
-    return new FeatureReceiver(this, contextHeader);
+    return new FeatureReceiver(this, contextHeader, currentContext(contextHeader));
   }
 
   /**

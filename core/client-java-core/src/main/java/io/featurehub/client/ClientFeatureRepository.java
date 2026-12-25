@@ -84,6 +84,11 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private final Object applyLock = new Object();
   // the context features now belong to (transport.context_of_features). Guarded by applyLock
   @Nullable private String contextHeader;
+  // how many times it has changed: a request for a, then b, then a again is still for an earlier context
+  // (transport.context_of_features.changed_back). Guarded by applyLock
+  private long contextChanges;
+  // between a change of context and its first full set (repository.update_rule_new_context). Guarded by applyLock
+  private boolean awaitingContextSet;
   // while applyForContext holds applyLock: what is told to listeners once it is released
   private final ThreadLocal<List<Runnable>> deferred = new ThreadLocal<>();
   private final List<Callback<Readiness>> readinessListeners = new CopyOnWriteArrayList<>();
@@ -262,11 +267,18 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   }
 
   @Override
-  public void currentContext(@Nullable String contextHeader) {
+  public long currentContext(@Nullable String contextHeader) {
     synchronized (applyLock) {
-      this.contextHeader = contextHeader;
+      if (!Objects.equals(contextHeader, this.contextHeader)) {
+        this.contextHeader = contextHeader;
+        contextChanges++;
+        awaitingContextSet = true;
+      }
+
+      return contextChanges;
     }
   }
+
 
   // for tests: the context recorded
   @Nullable String currentContextHeader() {
@@ -276,14 +288,14 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   }
 
   @Override
-  public boolean applyForContext(@Nullable String contextHeader, @NotNull Runnable apply) {
+  public boolean applyForContext(long context, @NotNull Runnable apply) {
     final List<Runnable> outer = deferred.get();
     final List<Runnable> tells = outer != null ? outer : new ArrayList<>();
     boolean current = false;
 
     try {
       synchronized (applyLock) {
-        current = Objects.equals(contextHeader, this.contextHeader);
+        current = context == contextChanges;
 
         if (current) {
           deferred.set(tells);
@@ -435,6 +447,11 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     log.trace("received {} features from {}", states.size(), source);
 
     final boolean initial = !hasReceivedInitialState;
+    // the first full set after a change of context replaces everything held, whatever the versions
+    // (repository.update_rule_new_context). A listener told of this set may change the context while it is applied:
+    // the set is then the previous context's (changed_by_a_listener)
+    final long changes = contextChanges;
+    final boolean replaceAll = awaitingContextSet;
     boolean changed = false;
     final Set<String> keys = new HashSet<>();
     final List<io.featurehub.sse.model.FeatureState> valid = new ArrayList<>(states.size());
@@ -446,7 +463,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       if (validFeature(fs, source)) {
         keys.add(fs.getKey());
         valid.add(fs);
-        changed = updateFeatureInternal(fs, force, fromSource, source) || changed;
+        changed = updateFeatureInternal(fs, force || replaceAll, fromSource, source) || changed;
       }
     }
 
@@ -463,6 +480,12 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     // only what was applied: a store must not keep or share an invalid feature
     queueForRawListenersLocked(l -> l.updateFeatures(valid, source), source);
 
+    final boolean contextChangedMeanwhile = changes != contextChanges;
+
+    if (!contextChangedMeanwhile) {
+      awaitingContextSet = false;
+    }
+
     synchronized (stateLock) {
       final Readiness changedTo;
       hasReceivedInitialState = true;
@@ -471,7 +494,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       // they are applied but readiness stays Stale. Failed is final.
       if (readiness == Readiness.Failed) {
         changedTo = null;
-      } else if (connectionFailed || environmentStale) {
+      } else if (connectionFailed || environmentStale || contextChangedMeanwhile) {
         changedTo = changeReadinessLocked(Readiness.Stale);
       } else {
         changedTo = changeReadinessLocked(Readiness.Ready);
@@ -688,7 +711,11 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       // by key otherwise, or when the feature held under the key has no id to compare
       holder = readValue.getId() == null ? null : featuresById.get(readValue.getId());
 
-      if (holder == null && readValue.getKey() != null) {
+      if (awaitingContextSet && hasReceivedInitialState) {
+        // the previous context's features are served until the new context's full set replaces them
+        // (repository.update_rule_new_context.until_then)
+        holder = null;
+      } else if (holder == null && readValue.getKey() != null) {
         final FeatureStateBase<?> byKey = features.get(readValue.getKey());
 
         if (byKey != null && (readValue.getId() == null || byKey.feature.fs == null || byKey.feature.fs.getId() == null)) {
@@ -766,7 +793,8 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     final boolean changed;
 
     synchronized (applyLock) {
-      changed = updateFeatureInternal(featureState, force, false, source);
+      // until the new context's full set, the previous context's features are served (update_rule_new_context.until_then)
+      changed = !(awaitingContextSet && hasReceivedInitialState) && updateFeatureInternal(featureState, force, false, source);
       queueForRawListenersLocked(l -> l.updateFeature(featureState, source), source);
     }
 

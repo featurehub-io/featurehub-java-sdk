@@ -139,7 +139,7 @@ class PollingRequestsSpec extends Specification {
   }
 
   def "a server evaluated context changed during a poll is asked for once that is answered, and ends with its own features"() {
-    given: "Edge evaluates kwong-pastry as the user's key, and is slow"
+    given: "Edge evaluates kwong-pastry as the user's context, and is slow"
       def inFlight = new AtomicInteger()
       def most = new AtomicInteger()
       server.dispatcher = new Dispatcher() {
@@ -158,17 +158,18 @@ class PollingRequestsSpec extends Specification {
       def ctx = config.newContext()
       def readiness = new CopyOnWriteArrayList()
     when:
-      def builds = ['ling', 'orm', 'fiona', 'tofu', 'uni'].collect { user ->
-        def build = ctx.userKey(user).build()
+      // a server evaluated key is for one user: ling, whose own plan changes
+      def builds = ['free', 'paid', 'family', 'student', 'pro'].collect { plan ->
+        def build = ctx.userKey('ling').attr('plan', plan).build()
         Thread.sleep(20)
         build
       }
       config.addReadinessListener { readiness << [it, ctx.feature('kwong-pastry').string] }
       builds*.get(5, TimeUnit.SECONDS)
     then:
-      requests*.getHeader('x-featurehub') == ['userkey=ling', 'userkey=uni']
+      requests*.getHeader('x-featurehub') == ['plan=free,userkey=ling', 'plan=pro,userkey=ling']
       most.get() == 1
-      ctx.feature('kwong-pastry').string == 'userkey=uni'
-      !readiness.any { it[0] == Readiness.Ready && it[1] != 'userkey=uni' }
+      ctx.feature('kwong-pastry').string == 'plan=pro,userkey=ling'
+      !readiness.any { it[0] == Readiness.Ready && it[1] != 'plan=pro,userkey=ling' }
   }
 }

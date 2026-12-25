@@ -103,11 +103,11 @@ class ActivePollingDelegateEdgeServiceSpec extends Specification {
       inner.currentIntervalMs() >> 60000
       def service = serviceCountingPending(pending)
     when: "the first context connects"
-      service.contextChange("userkey=ling", "sha-ling").get()
+      service.contextChange("plan=free,userkey=ling", "sha-ling").get()
     then:
       pending.size() == 1
     when: "it changes, and is then polled, while a poll is scheduled"
-      service.contextChange("userkey=orm", "sha-orm").get()
+      service.contextChange("plan=paid,userkey=ling", "sha-paid").get()
       service.poll().get()
     then:
       pending.size() == 1

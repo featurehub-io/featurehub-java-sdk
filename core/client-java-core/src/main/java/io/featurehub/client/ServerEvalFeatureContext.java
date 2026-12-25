@@ -1,5 +1,9 @@
 package io.featurehub.client;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -16,6 +20,12 @@ public class ServerEvalFeatureContext extends BaseClientContext {
    */
   public static final long CONTEXT_CHANGE_LIMIT_MS = 10_000L;
   private String xHeader;
+  // a server evaluated key is for one user (providers.context_change.single_context.one_user_enforced): has a context
+  // said who it is, and its user key (null for an anonymous user). Guarded by this
+  private boolean userKnown;
+  private String user;
+  // the attributes last built, which a refused context goes back to
+  private Map<String, List<String>> builtAttributes = new HashMap<>();
   private final RepositoryEventHandler newFeatureStateHandler;
   private final RepositoryEventHandler featureUpdatedHandler;
 
@@ -48,8 +58,57 @@ public class ServerEvalFeatureContext extends BaseClientContext {
     featureUpdatedHandler.cancel();
   }
 
+  /**
+   * {@link FeatureHubConfig#init()}: connects, but a context with no attributes does not say who the user is
+   * (one_user_enforced.who_the_user_is), so the user key set afterwards is the user's.
+   */
+  Future<ClientContext> buildBeforeUser() {
+    synchronized (this) {
+      if (!userKnown && attributes.isEmpty()) {
+        return buildContext();
+      }
+    }
+
+    return build();
+  }
+
+  /**
+   * Sends the context to FeatureHub, and waits for its features (for up to 10 seconds). A server evaluated key is for
+   * one user: a context with another user key, or that signs the user in or out, fails with
+   * {@link AnotherUserException}, makes no request, and the context goes back to what it was. Close this configuration
+   * and create a new one for another user.
+   */
   @Override
   public Future<ClientContext> build() {
+    synchronized (this) {
+      final String newUser = userOf(attributes);
+
+      if (userKnown && !Objects.equals(newUser, user)) {
+        attributes.clear();
+        attributes.putAll(builtAttributes);
+        log.error("[featurehub-sdk] a server evaluated key is for one user, and this context is another's: refused");
+
+        final CompletableFuture<ClientContext> refused = new CompletableFuture<>();
+        refused.completeExceptionally(new AnotherUserException());
+        return refused;
+      }
+
+      userKnown = true;
+      user = newUser;
+      builtAttributes = new HashMap<>(attributes);
+    }
+
+    return buildContext();
+  }
+
+  // no user key, or an empty one, is an anonymous user. Compared exactly, case included
+  private static String userOf(Map<String, List<String>> attributes) {
+    final List<String> keys = attributes.get(USER_KEY);
+    final String key = keys == null || keys.isEmpty() ? null : keys.get(0);
+    return key == null || key.isEmpty() ? null : key;
+  }
+
+  private Future<ClientContext> buildContext() {
     String newHeader = FeatureStateUtils.generateXFeatureHubHeaderFromMap(attributes);
     final String contextSha = FeatureStateUtils.contextSha(newHeader);
     // before anything is told of the change: a client that sends the attributes themselves builds its request from them

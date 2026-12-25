@@ -139,16 +139,16 @@ class JerseySSEClientSpec extends Specification {
         }
       }
     when: "we connect with one context"
-      serverEdge.contextChange("userkey=fred", "1").get()
+      serverEdge.contextChange("plan=free,userkey=ling", "1").get()
     then: "the reconnect sends back the last event id we received"
       new PollingConditions(timeout: 10).eventually { assert etags.size() == 2 }
       etags[0] == null
       etags[1] == "7"
     when: "the context changes"
-      serverEdge.contextChange("userkey=mary", "2")
+      serverEdge.contextChange("plan=paid,userkey=ling", "2")
     then: "we reconnect with the new context and no last event id"
-      new PollingConditions(timeout: 10).eventually { assert headers.contains("userkey=mary") }
-      etags[headers.indexOf("userkey=mary")] == null
+      new PollingConditions(timeout: 10).eventually { assert headers.contains("plan=paid,userkey=ling") }
+      etags[headers.indexOf("plan=paid,userkey=ling")] == null
       !serverEdge.stopped
     cleanup:
       serverEdge.close()
@@ -221,7 +221,7 @@ class JerseySSEClientSpec extends Specification {
           def source = super.makeEventSource(header, lastEventId)
           if (!changed) {
             changed = true
-            raceEdge.contextChange("userkey=mary", "2")
+            raceEdge.contextChange("plan=paid,userkey=ling", "2")
           }
           return source
         }
@@ -229,17 +229,17 @@ class JerseySSEClientSpec extends Specification {
     and: "only the new context's connection sends features"
       raceEdge.setNotify { EventInput i ->
         raceEdge.setNotify(null)
-        outputs["userkey=mary"].write(new OutboundEvent.Builder().name("features").id("3").data(mapper.writeValueAsString([
+        outputs["plan=paid,userkey=ling"].write(new OutboundEvent.Builder().name("features").id("3").data(mapper.writeValueAsString([
           new FeatureState().id(UUID.randomUUID()).key("key").l(true).value(true).type(FeatureValueType.BOOLEAN).version(1)])).build())
       }
     when: "we connect with the first context"
-      raceEdge.contextChange("userkey=fred", "1")
+      raceEdge.contextChange("plan=free,userkey=ling", "1")
     then: "we end up connected to the new context only"
       new PollingConditions(timeout: 10).eventually { assert raceConfig.repository.readiness == Readiness.Ready }
-      headers == ["userkey=fred", "userkey=mary"]
+      headers == ["plan=free,userkey=ling", "plan=paid,userkey=ling"]
       etags == [null, null]
     cleanup: "close from the server first so the client's pending read returns straight away"
-      outputs["userkey=mary"]?.close()
+      outputs["plan=paid,userkey=ling"]?.close()
       raceEdge.close()
   }
 
@@ -277,13 +277,13 @@ class JerseySSEClientSpec extends Specification {
     and: "the server sends features"
       callbackEdge.setNotify { EventInput i ->
         callbackEdge.setNotify(null)
-        outputs["userkey=fred"].write(new OutboundEvent.Builder().name("features").id("1").data(mapper.writeValueAsString([
+        outputs["plan=free,userkey=ling"].write(new OutboundEvent.Builder().name("features").id("1").data(mapper.writeValueAsString([
           new FeatureState().id(UUID.randomUUID()).key("key").l(true).value(true).type(FeatureValueType.BOOLEAN).version(1)])).build())
       }
     when: "the readiness callback (run on the connection thread) waits for another thread to change context"
       def finished = new java.util.concurrent.CompletableFuture<Boolean>()
-      callbackEdge.contextChange("userkey=fred", "1").thenRun {
-        def changer = Thread.start { callbackEdge.contextChange("userkey=mary", "2") }
+      callbackEdge.contextChange("plan=free,userkey=ling", "1").thenRun {
+        def changer = Thread.start { callbackEdge.contextChange("plan=paid,userkey=ling", "2") }
         changer.join(5000)
         finished.complete(!changer.alive)
       }
@@ -324,15 +324,15 @@ class JerseySSEClientSpec extends Specification {
       def submitted = []
       def client = recordingClient(submitted, [:], [], Mock(EdgeRetryService))
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       client.poll()
       client.poll()
       client.reconnect()
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
     then:
       submitted.size() == 1
     when: "the context changes"
-      client.contextChange("userkey=mary", "2")
+      client.contextChange("plan=paid,userkey=ling", "2")
     then: "the new context gets its own connection straight away, on its own thread"
       submitted.size() == 2
   }
@@ -343,23 +343,23 @@ class JerseySSEClientSpec extends Specification {
       def headers = []
       def reads = 0
       JerseySSEClient client
-      def fredInput = Mock(EventInput)
-      fredInput.isClosed() >> { reads > 1 } // only stops a client that keeps reading
-      fredInput.read() >> {
+      def freeInput = Mock(EventInput)
+      freeInput.isClosed() >> { reads > 1 } // only stops a client that keeps reading
+      freeInput.read() >> {
         reads++
         if (reads == 1) {
-          client.contextChange("userkey=mary", "2")
+          client.contextChange("plan=paid,userkey=ling", "2")
         }
         null
       }
       def stopped = false
-      def maryInput = Mock(EventInput)
-      maryInput.read() >> { stopped = true; null }
+      def paidInput = Mock(EventInput)
+      paidInput.read() >> { stopped = true; null }
       def retryer = Mock(EdgeRetryService)
       retryer.isStopped() >> { stopped }
-      client = recordingClient(submitted, ["userkey=fred": fredInput, "userkey=mary": maryInput], headers, retryer)
+      client = recordingClient(submitted, ["plan=free,userkey=ling": freeInput, "plan=paid,userkey=ling": paidInput], headers, retryer)
     when: "we connect with the first context"
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "the old connection read only once and the context change asked for a new one"
       reads == 1
@@ -367,7 +367,7 @@ class JerseySSEClientSpec extends Specification {
     when: "the new connection runs"
       submitted[1].run()
     then:
-      headers == ["userkey=fred", "userkey=mary"]
+      headers == ["plan=free,userkey=ling", "plan=paid,userkey=ling"]
   }
 
   def "streaming-unreadable-event: after an event we can't read no last event id is sent, so the server sends every feature"() {
@@ -392,9 +392,9 @@ class JerseySSEClientSpec extends Specification {
       retryer.fromValue("features") >> io.featurehub.sse.model.SSEResultState.FEATURES
       retryer.convertSSEState(io.featurehub.sse.model.SSEResultState.FEATURES, "bad-data", _, _) >> { throw new RuntimeException("JSON failed") }
       def lastEventIds = []
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer, lastEventIds)
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer, lastEventIds)
     when: "we connect, receive both events and then reconnect"
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
       stopped = false
       client.reconnect()
@@ -416,11 +416,11 @@ class JerseySSEClientSpec extends Specification {
       JerseySSEClient client
       def newContext = null
       retryer.convertSSEState(io.featurehub.sse.model.SSEResultState.FEATURES, "data", _, _) >> {
-        newContext = client.contextChange("userkey=mary", "2")
+        newContext = client.contextChange("plan=paid,userkey=ling", "2")
       }
-      client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "the new context is still waiting for its own features"
       newContext != null
@@ -434,7 +434,7 @@ class JerseySSEClientSpec extends Specification {
       retryer.isStopped() >> true
       def client = recordingClient(submitted, [:], [], retryer)
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       def polled = client.poll()
     then:
       future.done
@@ -471,7 +471,7 @@ class JerseySSEClientSpec extends Specification {
       retryer.isStopped() >> { stopped }
       def client = failingClient(submitted, retryer, new WebApplicationException(Response.status(status).build()))
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(state, client) >> { stopped = true }
@@ -492,7 +492,7 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, failure)
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(failure instanceof WebApplicationException ?
@@ -513,7 +513,7 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, failure)
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
       client.poll()
     then:
@@ -533,7 +533,7 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, failure)
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(failure instanceof WebApplicationException ?
@@ -561,22 +561,22 @@ class JerseySSEClientSpec extends Specification {
       client = customClient(submitted, retryer) { String header, String lastEventId ->
         headers.add(header)
         if (headers.size() == 1) {
-          client.contextChange("userkey=mary", "2")
+          client.contextChange("plan=paid,userkey=ling", "2")
           throw new WebApplicationException(Response.status(404).build())
         }
         return input
       }
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "the failure is ignored, and the context change has asked for a connection for the new context"
-      headers == ["userkey=fred"]
+      headers == ["plan=free,userkey=ling"]
       0 * retryer.edgeResult(*_)
       submitted.size() == 2
     when:
       submitted[1].run()
     then:
-      headers == ["userkey=fred", "userkey=mary"]
+      headers == ["plan=free,userkey=ling", "plan=paid,userkey=ling"]
   }
 
   def "closing the client while it is connecting is not reported as a failure"() {
@@ -589,7 +589,7 @@ class JerseySSEClientSpec extends Specification {
         throw new javax.ws.rs.ProcessingException(new InterruptedException("closed"))
       }
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       0 * retryer.edgeResult(*_)
@@ -651,7 +651,7 @@ class JerseySSEClientSpec extends Specification {
         lastEventIds.add(lastEventId)
         inputs.remove(0)
       }
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     when: "we reconnect, resuming from the last event id, and the stream stays open long enough to count as working"
       client.reconnect()
@@ -683,9 +683,9 @@ class JerseySSEClientSpec extends Specification {
       }
       def retryer = Mock(EdgeRetryService)
       retryer.fromValue("ack") >> io.featurehub.sse.model.SSEResultState.ACK
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -711,8 +711,8 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       retryer.fromValue("ack") >> io.featurehub.sse.model.SSEResultState.ACK
       def lastEventIds = []
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer, lastEventIds)
-      client.contextChange("userkey=fred", "1")
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer, lastEventIds)
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     when:
       client.reconnect()
@@ -738,7 +738,7 @@ class JerseySSEClientSpec extends Specification {
           return events.remove(0)
         }
         firstDone = first.done
-        laterDone = client.contextChange("userkey=fred", "1").done
+        laterDone = client.contextChange("plan=free,userkey=ling", "1").done
         stopped = true
         null
       }
@@ -747,9 +747,9 @@ class JerseySSEClientSpec extends Specification {
       retryer.fromValue("bye") >> io.featurehub.sse.model.SSEResultState.BYE
       retryer.fromValue("features") >> io.featurehub.sse.model.SSEResultState.FEATURES
       retryer.convertSSEState(io.featurehub.sse.model.SSEResultState.FEATURES, "bad-data", _, _) >> { throw new RuntimeException("JSON failed") }
-      client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      first = client.contextChange("userkey=fred", "1")
+      first = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "a bye before the features would have them evaluate the previous context's values"
       firstDone == released
@@ -794,7 +794,7 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, new WebApplicationException(Response.status(status).build()))
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.API_KEY_NOT_FOUND, client)
@@ -811,7 +811,7 @@ class JerseySSEClientSpec extends Specification {
       def client = failingClient(submitted, retryer,
         new javax.ws.rs.client.ResponseProcessingException(Response.status(status).build(), "unreadable body"))
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(state, client)
@@ -830,7 +830,7 @@ class JerseySSEClientSpec extends Specification {
       def client = failingClient(submitted, retryer,
         new javax.ws.rs.client.ResponseProcessingException(Response.status(200).build(), "text/html"))
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -861,10 +861,10 @@ class JerseySSEClientSpec extends Specification {
       def submitted = []
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, new java.net.ConnectException("refused"))
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     when: "we are polled and a context is built before the retryer reconnects"
-      def built = client.contextChange("userkey=fred", "1")
+      def built = client.contextChange("plan=free,userkey=ling", "1")
       def polled = client.poll()
     then: "nothing connects, and the callers aren't held up as no features are coming yet"
       submitted.size() == 1
@@ -881,10 +881,10 @@ class JerseySSEClientSpec extends Specification {
       def submitted = []
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, new java.net.ConnectException("refused"))
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     when:
-      def future = client.contextChange("userkey=mary", "2")
+      def future = client.contextChange("plan=paid,userkey=ling", "2")
     then:
       submitted.size() == 2
       !future.done
@@ -912,8 +912,8 @@ class JerseySSEClientSpec extends Specification {
       }
       def retryer = Mock(EdgeRetryService)
       retryer.fromValue("features") >> io.featurehub.sse.model.SSEResultState.FEATURES
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
-      client.contextChange("userkey=fred", "1")
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     when: "the retryer reconnects, and before the new connection has sent anything we are polled"
       client.reconnect()
@@ -938,9 +938,9 @@ class JerseySSEClientSpec extends Specification {
       }
       def retryer = Mock(EdgeRetryService)
       retryer.fromValue("features") >> io.featurehub.sse.model.SSEResultState.FEATURES
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -953,9 +953,9 @@ class JerseySSEClientSpec extends Specification {
       def input = Mock(EventInput)
       input.read() >> { throw new javax.ws.rs.ProcessingException(new java.net.SocketTimeoutException("Read timed out")) }
       def retryer = Mock(EdgeRetryService)
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -968,7 +968,7 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, new java.net.ConnectException("refused"))
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -983,9 +983,9 @@ class JerseySSEClientSpec extends Specification {
       input.isClosed() >> { closed }
       input.read() >> { closed = true; null }
       def retryer = Mock(EdgeRetryService)
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      def future = client.contextChange("userkey=fred", "1")
+      def future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "the stream never worked, so reconnecting straight away would loop as fast as it is closed"
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -1011,9 +1011,9 @@ class JerseySSEClientSpec extends Specification {
       }
       def retryer = Mock(EdgeRetryService)
       retryer.fromValue("features") >> io.featurehub.sse.model.SSEResultState.FEATURES
-      def client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      def client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -1025,7 +1025,7 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, new javax.ws.rs.ProcessingException(cause))
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       1 * retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, client)
@@ -1059,14 +1059,14 @@ class JerseySSEClientSpec extends Specification {
         protected EventInput makeEventSource(String header, String lastEventId) {
           headers.add(header)
           if (headers.size() == 1) {
-            client.contextChange("userkey=mary", "2")
-            client.contextChange("userkey=fred", "1")
+            client.contextChange("plan=paid,userkey=ling", "2")
+            client.contextChange("plan=free,userkey=ling", "1")
           }
           return input
         }
       }
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "the first connection is discarded, each context change asked for its own"
       1 * input.close()
@@ -1074,7 +1074,7 @@ class JerseySSEClientSpec extends Specification {
     when: "the current context's connection runs"
       submitted[2].run()
     then:
-      headers == ["userkey=fred", "userkey=fred"]
+      headers == ["plan=free,userkey=ling", "plan=free,userkey=ling"]
   }
 
   def "a server evaluated context change while the retryer is backing off cancels the retryer's reconnect"() {
@@ -1082,10 +1082,10 @@ class JerseySSEClientSpec extends Specification {
       def submitted = []
       def retryer = Mock(EdgeRetryService)
       def client = failingClient(submitted, retryer, new java.net.ConnectException("refused"))
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     when: "the context changes, connecting straight away"
-      client.contextChange("userkey=mary", "2")
+      client.contextChange("plan=paid,userkey=ling", "2")
     then: "the old backoff can't cut a later one short, or hold a later reconnect up behind it"
       1 * retryer.cancelReconnects()
       submitted.size() == 2
@@ -1103,16 +1103,16 @@ class JerseySSEClientSpec extends Specification {
       def client = new JerseySSEClient(null, serverEvalConfig, Mock(EdgeRetryService)) {
         @Override
         protected EventInput makeEventSource(String header, String lastEventId) {
-          if (header == "userkey=fred") {
+          if (header == "plan=free,userkey=ling") {
             return blocked
           }
           secondConnected.countDown()
           throw new java.net.ConnectException("refused")
         }
       }
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
     when: "the context changes while the old connection is blocked reading"
-      client.contextChange("userkey=mary", "2")
+      client.contextChange("plan=paid,userkey=ling", "2")
     then: "the new context connects straight away"
       secondConnected.await(5, java.util.concurrent.TimeUnit.SECONDS)
     cleanup:
@@ -1134,7 +1134,7 @@ class JerseySSEClientSpec extends Specification {
         }
       }
     when:
-      client.contextChange("userkey=mary", "2")
+      client.contextChange("plan=paid,userkey=ling", "2")
     then:
       daemon.get(5, java.util.concurrent.TimeUnit.SECONDS)
     cleanup:
@@ -1158,7 +1158,7 @@ class JerseySSEClientSpec extends Specification {
         }
       }
     when: "the context changes"
-      client.contextChange("userkey=mary", "2")
+      client.contextChange("plan=paid,userkey=ling", "2")
     then: "we connect for it straight away"
       connecting.await(5, java.util.concurrent.TimeUnit.SECONDS)
     cleanup:
@@ -1179,7 +1179,7 @@ class JerseySSEClientSpec extends Specification {
       input.read() >> {
         reads++
         if (reads == 1) {
-          polled = client.contextChange("userkey=fred", "1")
+          polled = client.contextChange("plan=free,userkey=ling", "1")
           doneBeforeFeatures = polled.done
           return Mock(org.glassfish.jersey.media.sse.InboundEvent) { getName() >> "features"; getId() >> "1"; readData() >> "data" }
         }
@@ -1190,9 +1190,9 @@ class JerseySSEClientSpec extends Specification {
       def retryer = Mock(EdgeRetryService)
       retryer.isStopped() >> { stopped }
       retryer.fromValue("features") >> io.featurehub.sse.model.SSEResultState.FEATURES
-      client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      client.contextChange("userkey=fred", "1")
+      client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then:
       doneBeforeFeatures == false
@@ -1208,11 +1208,11 @@ class JerseySSEClientSpec extends Specification {
       def later = null
       retryer.edgeResult(io.featurehub.client.edge.EdgeConnectionState.CONNECTION_FAILURE, _) >> {
         client.reconnect()
-        later = client.contextChange("userkey=fred", "1")
+        later = client.contextChange("plan=free,userkey=ling", "1")
       }
       client = failingClient(submitted, retryer, new java.net.ConnectException("refused"))
     when:
-      def first = client.contextChange("userkey=fred", "1")
+      def first = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "the first caller is released, but the later one waits for the next attempt"
       first.done
@@ -1244,9 +1244,9 @@ class JerseySSEClientSpec extends Specification {
       retryer.isStopped() >> { stopped }
       retryer.fromValue("features") >> io.featurehub.sse.model.SSEResultState.FEATURES
       retryer.convertSSEState(*_) >> { throw new RuntimeException("JSON failed") }
-      client = recordingClient(submitted, ["userkey=fred": input], [], retryer)
+      client = recordingClient(submitted, ["plan=free,userkey=ling": input], [], retryer)
     when:
-      future = client.contextChange("userkey=fred", "1")
+      future = client.contextChange("plan=free,userkey=ling", "1")
       submitted[0].run()
     then: "the caller still waited after the failure, and was released once the connection went"
       doneAfterFailure == false
@@ -1365,9 +1365,9 @@ class JerseySSEClientSpec extends Specification {
         }
       }
     when:
-      oldStyle.openStream("userkey=fred", "7")
+      oldStyle.openStream("plan=free,userkey=ling", "7")
     then:
-      asked == ["old", "userkey=fred/7"]
+      asked == ["old", "plan=free,userkey=ling/7"]
     cleanup:
       oldStyle.close()
   }

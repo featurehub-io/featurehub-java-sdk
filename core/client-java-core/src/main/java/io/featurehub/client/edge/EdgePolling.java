@@ -40,6 +40,8 @@ public class EdgePolling {
   @NotNull private String contextSha = "0";
   // which context the ETag and any request in flight belong to: a context change moves it on
   private long contextGeneration = 0;
+  // the repository's count of context changes for xFeaturehubHeader. Guarded by lock
+  private long repositoryContext;
   @Nullable private String etag;
   // the current context has been asked for, whether or not it was answered
   private boolean requested;
@@ -58,15 +60,14 @@ public class EdgePolling {
      */
     @NotNull public final Map<String, String> headers;
     final long generation;
-    // the context the request is for (its x-featurehub header), taken with its contextSha and ETag
-    @Nullable final String contextHeader;
+    // the change of context the request is for, as the repository counts them (transport.context_of_features)
+    final long context;
 
-    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation,
-            @Nullable String contextHeader) {
+    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation, long context) {
       this.url = url;
       this.headers = headers;
       this.generation = generation;
-      this.contextHeader = contextHeader;
+      this.context = context;
     }
   }
 
@@ -116,7 +117,7 @@ public class EdgePolling {
       requested = true;
 
       return new Request(EdgeRequest.pollingUrl(config, contextSha), Collections.unmodifiableMap(headers),
-        contextGeneration, xFeaturehubHeader);
+        contextGeneration, repositoryContext);
     }
   }
 
@@ -127,9 +128,10 @@ public class EdgePolling {
    */
   public boolean contextChange(@Nullable String header, @NotNull String sha) {
     // the repository then ignores what a request for the old context brings (transport.context_of_features)
-    repository.currentContext(header);
+    final long context = repository.currentContext(header);
 
     synchronized (lock) {
+      repositoryContext = context;
       final boolean changed = !sha.equals(contextSha) || (header == null ? xFeaturehubHeader != null :
         !header.equals(xFeaturehubHeader));
 
@@ -214,7 +216,7 @@ public class EdgePolling {
 
         // and only if the repository's context is still the request's: it changes before we are told
         // (transport.context_of_features)
-        if (!repository.applyForContext(request.contextHeader, () -> {
+        if (!repository.applyForContext(request.context, () -> {
           etag = etagHeader;
 
           // with a configured interval of 0 (poll once) a pollInterval does not start polling again
@@ -239,7 +241,7 @@ public class EdgePolling {
       // the key is rejected, 429 included: it will not change by asking again. A rejection of a context that has since
       // been replaced (its header, say) says nothing about the new one, which is asked for next
       synchronized (lock) {
-        if (request.generation != contextGeneration || !repository.applyForContext(request.contextHeader, () -> {
+        if (request.generation != contextGeneration || !repository.applyForContext(request.context, () -> {
           log.error("[featurehub-sdk] FeatureHub rejected the request ({}), polling has stopped", status);
           stopForGood();
           repository.notify(SSEResultState.FAILURE, SOURCE);

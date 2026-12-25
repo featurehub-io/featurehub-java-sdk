@@ -247,10 +247,10 @@ class RestClientSpec extends Specification {
     given:
       repo.getReadiness() >> Readiness.Ready
       mockWebServer.enqueue(response(200, body(), [etag: '"etag-ling"']))
-      client.contextChange("userkey=ling", "sha-ling").get()
+      client.contextChange("plan=free,userkey=ling", "sha-ling").get()
     expect:
-      !client.needsContextChange("userkey=ling", "sha-ling")
-      client.needsContextChange("userkey=orm", "sha-orm")
+      !client.needsContextChange("plan=free,userkey=ling", "sha-ling")
+      client.needsContextChange("plan=paid,userkey=ling", "sha-paid")
       mockWebServer.takeRequest(1, TimeUnit.SECONDS) != null
   }
 }

@@ -45,6 +45,8 @@ public class SnapshotPolling {
 
   private String url;
   private long generation;
+  // the repository's count of context changes for header. Guarded by lock
+  private long repositoryContext;
   @Nullable private String header;
   @Nullable private String etag;
   @Nullable private String etagUrl;
@@ -60,15 +62,14 @@ public class SnapshotPolling {
     @NotNull public final String url;
     @NotNull public final Map<String, String> headers;
     final long generation;
-    // the context the request is for (its x-featurehub header)
-    @Nullable final String contextHeader;
+    // the change of context the request is for, as the repository counts them (transport.context_of_features)
+    final long context;
 
-    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation,
-            @Nullable String contextHeader) {
+    Request(@NotNull String url, @NotNull Map<String, String> headers, long generation, long context) {
       this.url = url;
       this.headers = headers;
       this.generation = generation;
-      this.contextHeader = contextHeader;
+      this.context = context;
     }
   }
 
@@ -110,7 +111,7 @@ public class SnapshotPolling {
       }
 
       requested = true;
-      return new Request(url, Collections.unmodifiableMap(headers), generation, header);
+      return new Request(url, Collections.unmodifiableMap(headers), generation, repositoryContext);
     }
   }
 
@@ -151,9 +152,10 @@ public class SnapshotPolling {
    */
   public boolean contextChange(@Nullable String header) {
     // the repository then ignores what a request for the old context brings (transport.context_of_features)
-    repository.currentContext(header);
+    final long context = repository.currentContext(header);
 
     synchronized (lock) {
+      repositoryContext = context;
       this.header = header;
       final String next = sendContext ? url(baseUrl, attributesOf(header)) : baseUrl;
 
@@ -196,7 +198,7 @@ public class SnapshotPolling {
         // applied holding the lock, so a context can't start changing between the check and the features reaching the
         // repository (which would make it Ready with the old context's), and only if the repository's context is still
         // the request's: it changes before we are told
-        if (!repository.applyForContext(request.contextHeader, () -> {
+        if (!repository.applyForContext(request.context, () -> {
           etag = etagHeader != null ? etagHeader : (snapshot.getSha() != null ? SnapshotSha.etag(snapshot.getSha()) : null);
           etagUrl = etag == null ? null : request.url;
           repository.updateFeatures(snapshot.getFeatures(), SOURCE);
@@ -209,7 +211,7 @@ public class SnapshotPolling {
     } else if (status >= 400 && status < 500 && status != 429) {
       synchronized (lock) {
         // a rejection of a context that has since been replaced says nothing about the new one, which is asked for next
-        if (request.generation != generation || !repository.applyForContext(request.contextHeader, () -> {
+        if (request.generation != generation || !repository.applyForContext(request.context, () -> {
           stopped = true;
           log.error("[featurehub-sdk] the features server rejected the request ({}), polling has stopped", status);
           repository.notify(SSEResultState.FAILURE, SOURCE);

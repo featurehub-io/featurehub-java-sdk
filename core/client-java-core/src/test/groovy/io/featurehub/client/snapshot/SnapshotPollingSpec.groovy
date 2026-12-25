@@ -96,10 +96,10 @@ class SnapshotPollingSpec extends Specification {
   def "client-if-none-match-per-url: after a context change the first request carries no If-None-Match"() {
     given:
       def p = polling()
-      p.contextChange('userkey=ling')
+      p.contextChange('plan=free,userkey=ling')
       p.response(p.request(), 200, '"e1"', body)
     when:
-      p.contextChange('userkey=orm')
+      p.contextChange('plan=paid,userkey=ling')
     then:
       !p.request().headers.containsKey('If-None-Match')
   }
@@ -107,10 +107,10 @@ class SnapshotPollingSpec extends Specification {
   def "client-discards-stale-context: a response that arrives after the context changed is not loaded"() {
     given:
       def p = polling()
-      p.contextChange('userkey=ling')
+      p.contextChange('plan=free,userkey=ling')
       def req = p.request()
     when:
-      p.contextChange('userkey=orm')
+      p.contextChange('plan=paid,userkey=ling')
       p.response(req, 200, '"e1"', body)
     then:
       0 * repo.updateFeatures(*_)
@@ -165,11 +165,11 @@ class SnapshotPollingSpec extends Specification {
     expect:
       p.needsContextChange(null)
     when:
-      p.contextChange('userkey=ling')
+      p.contextChange('plan=free,userkey=ling')
       p.response(p.request(), 200, '"e1"', body)
     then:
-      !p.needsContextChange('userkey=ling')
-      p.needsContextChange('userkey=orm')
+      !p.needsContextChange('plan=free,userkey=ling')
+      p.needsContextChange('plan=paid,userkey=ling')
   }
 
   def "a value holding a comma is sent as one value when the attributes are given"() {
@@ -183,19 +183,19 @@ class SnapshotPollingSpec extends Specification {
     then:
       p.request().url == 'https://my.app/features?shop=Abu%20Chicken%20Kwong%2C%20Isaan&tags=tofu&tags=uni'
     when: "a context the attributes are not those of"
-      p.contextChange('userkey=orm')
+      p.contextChange('plan=paid,userkey=ling')
     then:
-      p.request().url == 'https://my.app/features?userkey=orm'
+      p.request().url == 'https://my.app/features?plan=paid&userkey=ling'
   }
 
   def "going back to a context whose features were held fetches them again, a 304 would leave the repository Stale"() {
     given:
       def p = polling(true, 'https://my.app/features')
-      p.contextChange('userkey=ling')
+      p.contextChange('plan=free,userkey=ling')
       p.response(p.request(), 200, '"ling"', body)
     when:
-      p.contextChange('userkey=orm')
-      p.contextChange('userkey=ling')
+      p.contextChange('plan=paid,userkey=ling')
+      p.contextChange('plan=free,userkey=ling')
     then:
       !p.request().headers.containsKey('If-None-Match')
   }
@@ -203,21 +203,21 @@ class SnapshotPollingSpec extends Specification {
   def "a rejection for a context that has since changed neither stops polling nor fails: the new context is asked for"() {
     given:
       def p = polling()
-      p.contextChange('userkey=ling')
+      p.contextChange('plan=free,userkey=ling')
       def req = p.request()
     when:
-      p.contextChange('userkey=orm')
+      p.contextChange('plan=paid,userkey=ling')
       p.response(req, 403, null, null)
     then:
       0 * repo.notify(*_)
       !p.stopped
-      p.request().url.endsWith('userkey=orm')
+      p.request().url.endsWith('plan=paid&userkey=ling')
   }
 
   def "a context can't start changing while a snapshot's features are being applied"() {
     given:
       def p = polling()
-      p.contextChange('userkey=ling')
+      p.contextChange('plan=free,userkey=ling')
       def applying = new java.util.concurrent.CountDownLatch(1)
       def finish = new java.util.concurrent.CountDownLatch(1)
       repo.updateFeatures(_, _) >> { applying.countDown(); finish.await(5, java.util.concurrent.TimeUnit.SECONDS) }
@@ -225,7 +225,7 @@ class SnapshotPollingSpec extends Specification {
       def answer = java.util.concurrent.CompletableFuture.runAsync { p.response(req, 200, '"e1"', body) }
       applying.await(5, java.util.concurrent.TimeUnit.SECONDS)
     when:
-      def change = java.util.concurrent.CompletableFuture.runAsync { p.contextChange('userkey=orm') }
+      def change = java.util.concurrent.CompletableFuture.runAsync { p.contextChange('plan=paid,userkey=ling') }
       Thread.sleep(200)
     then:
       !change.done

@@ -20,10 +20,12 @@ import org.jetbrains.annotations.Nullable;
 public final class FeatureReceiver {
   @NotNull private final InternalFeatureRepository repository;
   @Nullable private final String contextHeader;
+  private final long context;
 
-  FeatureReceiver(@NotNull InternalFeatureRepository repository, @Nullable String contextHeader) {
+  FeatureReceiver(@NotNull InternalFeatureRepository repository, @Nullable String contextHeader, long context) {
     this.repository = repository;
     this.contextHeader = contextHeader;
+    this.context = context;
   }
 
   /** @return the context's x-featurehub header this receiver is for, null for none */
@@ -33,22 +35,22 @@ public final class FeatureReceiver {
 
   /** @return true if the context is still this receiver's */
   public boolean isCurrent() {
-    return repository.applyForContext(contextHeader, () -> { });
+    return repository.applyForContext(context, () -> { });
   }
 
   /** A full set. @return false if it was ignored, as the context has changed */
   public boolean updateFeatures(@NotNull List<FeatureState> features, @NotNull String source) {
-    return repository.applyForContext(contextHeader, () -> repository.updateFeatures(features, source));
+    return repository.applyForContext(context, () -> repository.updateFeatures(features, source));
   }
 
   /** One feature. @return false if it was ignored, as the context has changed */
   public boolean updateFeature(@NotNull FeatureState feature, @NotNull String source) {
-    return repository.applyForContext(contextHeader, () -> repository.updateFeature(feature, source));
+    return repository.applyForContext(context, () -> repository.updateFeature(feature, source));
   }
 
   /** A deleted feature. @return false if it was ignored, as the context has changed */
   public boolean deleteFeature(@NotNull FeatureState feature, @NotNull String source) {
-    return repository.applyForContext(contextHeader, () -> repository.deleteFeature(feature, source));
+    return repository.applyForContext(context, () -> repository.deleteFeature(feature, source));
   }
 
   /**
@@ -57,11 +59,11 @@ public final class FeatureReceiver {
    * @return false if it was ignored, as the context has changed
    */
   public boolean notify(@NotNull SSEResultState state, @NotNull String source) {
-    return repository.applyForContext(contextHeader, () -> repository.notify(state, source));
+    return repository.applyForContext(context, () -> repository.notify(state, source));
   }
 
   /** FeatureHub says the environment is stale. @return false if it was ignored, as the context has changed */
   public boolean markEnvironmentStale() {
-    return repository.applyForContext(contextHeader, repository::markEnvironmentStale);
+    return repository.applyForContext(context, repository::markEnvironmentStale);
   }
 }

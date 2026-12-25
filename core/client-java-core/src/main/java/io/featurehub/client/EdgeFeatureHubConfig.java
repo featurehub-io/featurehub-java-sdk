@@ -437,7 +437,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @Override
   public Future<ClientContext> init() {
     checkClosed();
-    return newContext().build();
+    return startContext();
   }
 
   /**
@@ -460,7 +460,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   public void init(long timeout, TimeUnit unit) {
     checkClosed();
     try {
-      final Future<ClientContext> futureContext = newContext().build();
+      final Future<ClientContext> futureContext = startContext();
       futureContext.get(timeout, unit);
     } catch (ConfigurationClosedException | FeatureHubValidationException e) {
       // a mistake in the configuration fails, rather than leaving a config that is never ready
@@ -473,6 +473,17 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @Override
   public boolean isServerEvaluation() {
     return serverEvaluation;
+  }
+
+  /**
+   * init(): starts the connection. With a server evaluated key and no attributes yet, it does not say who the user is
+   * (featurehub-protocol.yaml providers.context_change.single_context.one_user_enforced.who_the_user_is).
+   */
+  private Future<ClientContext> startContext() {
+    final ClientContext context = newContext();
+
+    return context instanceof ServerEvalFeatureContext ? ((ServerEvalFeatureContext) context).buildBeforeUser() :
+      context.build();
   }
 
   @Override

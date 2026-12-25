@@ -20,9 +20,10 @@ class ServerEvalContextRequestsSpec extends Specification {
   MockWebServer server = new MockWebServer()
   List<String> contexts = new CopyOnWriteArrayList<>()
   EdgeFeatureHubConfig config
-  volatile int ormDelayMs = 0
-  volatile int ormStatus = 200
-  // for the other users
+  // a server evaluated key is for one user: ling, whose own plan changes. The paid plan's answer can be held up
+  volatile int paidDelayMs = 0
+  volatile int paidStatus = 200
+  // for the other plans
   Map<String, Integer> delaysMs = new java.util.concurrent.ConcurrentHashMap<>()
   Map<String, Integer> statuses = new java.util.concurrent.ConcurrentHashMap<>()
 
@@ -32,15 +33,15 @@ class ServerEvalContextRequestsSpec extends Specification {
       MockResponse dispatch(RecordedRequest request) {
         def context = request.getHeader('x-featurehub')
         contexts << String.valueOf(context)
-        def user = context?.replace('userkey=', '') ?: 'nobody'
+        def plan = (context =~ /plan=([^,]*)/).with { it.find() ? it.group(1) : 'none' }
         def response = new MockResponse().setResponseCode(200).setBody(
           "[{\"id\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"features\":[{\"id\":\"a1b2c3d4-0000-4000-8000-0000000000f1\"," +
-            "\"key\":\"whose\",\"version\":1,\"type\":\"STRING\",\"value\":\"$user\",\"l\":false}]}]")
-        if (user == 'orm') {
-          response.setResponseCode(ormStatus).setHeadersDelay(ormDelayMs, TimeUnit.MILLISECONDS)
+            "\"key\":\"whose\",\"version\":1,\"type\":\"STRING\",\"value\":\"$plan\",\"l\":false}]}]")
+        if (plan == 'paid') {
+          response.setResponseCode(paidStatus).setHeadersDelay(paidDelayMs, TimeUnit.MILLISECONDS)
         } else {
-          response.setResponseCode(statuses.getOrDefault(user, 200))
-            .setHeadersDelay(delaysMs.getOrDefault(user, 0), TimeUnit.MILLISECONDS)
+          response.setResponseCode(statuses.getOrDefault(plan, 200))
+            .setHeadersDelay(delaysMs.getOrDefault(plan, 0), TimeUnit.MILLISECONDS)
         }
         response
       }
@@ -57,20 +58,20 @@ class ServerEvalContextRequestsSpec extends Specification {
 
   def "single_context: after context A, while B's request is delayed, A's values are never Ready as B's (#outcome)"() {
     given:
-      ormDelayMs = 1500
-      ormStatus = status
-      def ctx = config.newContext().userKey('ling').build().get(5, TimeUnit.SECONDS)
-      assert ctx.feature('whose').string == 'ling'
+      paidDelayMs = 1500
+      paidStatus = status
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      assert ctx.feature('whose').string == 'free'
       assert config.readiness == Readiness.Ready
-    when: "B is asked for, and read at once"
-      def building = ctx.userKey('orm').build()
+    when: "the user's plan B is asked for, and read at once"
+      def building = ctx.attr('plan', 'paid').build()
     then: "the repository says at once that what it holds is not current"
       config.readiness == Readiness.Stale
     when:
       try { building.get(5, TimeUnit.SECONDS) } catch (Exception ignored) {}
     then:
       config.readiness == expected
-      status != 200 || ctx.feature('whose').string == 'orm'
+      status != 200 || ctx.feature('whose').string == 'paid'
     where:
       outcome         | status || expected
       'B arrives'     | 200    || Readiness.Ready
@@ -98,40 +99,40 @@ class ServerEvalContextRequestsSpec extends Specification {
 
   def "several different context changes in quick succession share one request, for the last context"() {
     given:
-      def ctx = config.newContext().userKey('ling').build().get(5, TimeUnit.SECONDS)
-      ormDelayMs = 300
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      paidDelayMs = 300
       contexts.clear()
     when:
-      def building = ['orm', 'fiona', 'chago', 'uni'].collect { ctx.userKey(it).build() }
+      def building = ['paid', 'family', 'student', 'pro'].collect { ctx.attr('plan', it).build() }
       building*.get(5, TimeUnit.SECONDS)
       Thread.sleep(100)
     then: "the first may already be on its way; the rest share one, for the last"
       contexts.size() <= 2
-      contexts.last() == 'userkey=uni'
-      contexts.count('userkey=uni') == 1
-      ctx.feature('whose').string == 'uni'
+      contexts.last() == 'plan=pro,userkey=ling'
+      contexts.count('plan=pro,userkey=ling') == 1
+      ctx.feature('whose').string == 'pro'
   }
 
   def "direct-context-change-limit: polling a server that doesn't answer, build() finishes at its 10 second limit"() {
     given:
-      def ctx = config.newContext().userKey('ling').build().get(5, TimeUnit.SECONDS)
-      ormDelayMs = 14_000
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      paidDelayMs = 14_000
     when:
       def start = System.currentTimeMillis()
-      ctx.userKey('orm').build().get(20, TimeUnit.SECONDS)
+      ctx.attr('plan', 'paid').build().get(20, TimeUnit.SECONDS)
       def took = System.currentTimeMillis() - start
     then:
       took >= 9_500
       took < 11_500
       config.readiness == Readiness.Stale
-      ctx.feature('whose').string == 'ling'
+      ctx.feature('whose').string == 'free'
   }
 
   def "direct-context-change-limit: closing the SDK ends a build() that is waiting, at once"() {
     given:
-      def ctx = config.newContext().userKey('ling').build().get(5, TimeUnit.SECONDS)
-      ormDelayMs = 4_000 // long after the close, and over before the server is shut down
-      def building = ctx.userKey('orm').build()
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      paidDelayMs = 4_000 // long after the close, and over before the server is shut down
+      def building = ctx.attr('plan', 'paid').build()
       Thread.sleep(300)
     when:
       def start = System.currentTimeMillis()
@@ -146,42 +147,42 @@ class ServerEvalContextRequestsSpec extends Specification {
       config.close()
       config = new EdgeFeatureHubConfig(server.url('/').toString(), 'default/a1b2c3d4-0000-4000-8000-000000000001/ling')
       config.restActive(5)
-      def ctx = config.newContext().userKey('ling').build().get(5, TimeUnit.SECONDS)
-      ormStatus = 503
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      paidStatus = 503
     when:
       def start = System.currentTimeMillis()
-      ctx.userKey('orm').build().get(20, TimeUnit.SECONDS)
+      ctx.attr('plan', 'paid').build().get(20, TimeUnit.SECONDS)
     then:
       System.currentTimeMillis() - start < 10_500
       config.readiness == Readiness.Stale
-      ctx.feature('whose').string == 'ling'
+      ctx.feature('whose').string == 'free'
     when: "the server recovers"
-      ormStatus = 200
+      paidStatus = 200
       def deadline = System.currentTimeMillis() + 12_000
-      while (ctx.feature('whose').string != 'orm' && System.currentTimeMillis() < deadline) { Thread.sleep(100) }
+      while (ctx.feature('whose').string != 'paid' && System.currentTimeMillis() < deadline) { Thread.sleep(100) }
     then:
-      ctx.feature('whose').string == 'orm'
+      ctx.feature('whose').string == 'paid'
       config.readiness == Readiness.Ready
   }
 
   def "direct-context-change-overtaken: polling, a change overtaken by another waits for the newest one's features"() {
     given:
-      def ctx = config.newContext().userKey('ling').build().get(5, TimeUnit.SECONDS)
-      delaysMs['kornaphat'] = 1000
-      ormDelayMs = 1500
-    when: "kornaphat is asked for, then orm before kornaphat's answer"
-      def first = ctx.userKey('kornaphat').build()
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      delaysMs['trial'] = 1000
+      paidDelayMs = 1500
+    when: "the trial plan is asked for, then the paid plan before the trial's answer"
+      def first = ctx.attr('plan', 'trial').build()
       Thread.sleep(200)
-      def second = ctx.userKey('orm').build()
-      Thread.sleep(1300) // kornaphat's answer has come
+      def second = ctx.attr('plan', 'paid').build()
+      Thread.sleep(1300) // the trial's answer has come
     then: "neither has finished"
       !first.done
       !second.done
     when:
       first.get(5, TimeUnit.SECONDS)
       second.get(5, TimeUnit.SECONDS)
-    then: "both finish once orm's features are held"
-      ctx.feature('whose').string == 'orm'
+    then: "both finish once the paid plan's features are held"
+      ctx.feature('whose').string == 'paid'
       config.readiness == Readiness.Ready
   }
 }
