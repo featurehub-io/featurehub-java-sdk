@@ -84,6 +84,53 @@ class YamlAfterFeatureHubSpec extends Specification {
       repo.readiness == Readiness.Stale
   }
 
+  // read-only mode: the shared store is the only source, and gives its sets forced (read_only.repository.full_sets)
+  def sharedStoreSet() {
+    repo.updateFeatures([new FeatureState().id(UUID.randomUUID()).environmentId(envId).key("kwong-pastry").version(3)
+                           .l(false).type(FeatureValueType.STRING).value("taro")], true, "redis-store")
+  }
+
+  def "read-only-yaml-after-store: a YAML store created after the shared store's features were loaded changes nothing"() {
+    given:
+      sharedStoreSet()
+      listen()
+    when:
+      new LocalYamlFeatureStore(config, file.absolutePath)
+    then:
+      repo.getFeat("kwong-pastry").string == "taro"
+      !repo.getFeat("keep-silent").exists()
+      told == 0
+      changed == 0
+      0 * raw._
+  }
+
+  def "read-only-yaml-after-store: a YAML set with a higher version, after the shared store's, changes nothing"() {
+    given:
+      sharedStoreSet()
+      listen()
+    when:
+      repo.updateFeatures([new FeatureState().id(UUID.randomUUID()).environmentId(envId).key("kwong-pastry").version(9)
+                             .l(false).type(FeatureValueType.STRING).value("mango")], "local-yaml-store")
+    then:
+      repo.getFeat("kwong-pastry").string == "taro"
+      told == 0
+      changed == 0
+      0 * raw._
+  }
+
+  def "read-only-yaml-after-store: a YAML store created first is used until the shared store's features are loaded"() {
+    when:
+      new LocalYamlFeatureStore(config, file.absolutePath)
+    then:
+      repo.getFeat("kwong-pastry").string == "mango"
+      repo.getFeat("keep-silent").flag
+    when:
+      sharedStoreSet()
+    then:
+      repo.getFeat("kwong-pastry").string == "taro"
+      !repo.getFeat("keep-silent").exists()
+  }
+
   def "after a rejected key with no features, the file's are used"() {
     given:
       repo.notify(SSEResultState.FAILURE, "featurehub-edge")

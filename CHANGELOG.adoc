@@ -77,7 +77,8 @@ Changed behaviour:
 - What a store reads that has entries but not one valid feature (`[{}]`, say) is ignored, not taken as an empty set
   that removes every feature.
 - A local YAML store created after FeatureHub has sent its features is ignored, with a warning: it removed every
-  feature not in the file.
+  feature not in the file. In read-only mode the same goes once the shared store's features have been loaded; the
+  file's replaced them until the shared store gave them again.
 - A feature whose version is not a number, `"5"` included, is invalid and skipped, and the other features are
   applied. Text failed the whole update, and `"5"` was taken as 5.
 - The snapshot client never sends an `If-None-Match` header of the application's own: a `304` to the first request
@@ -86,6 +87,10 @@ Changed behaviour:
   covers an OKHttp interceptor in a subclass's client, and a filter on a Jersey `Client` given to the SDK or on
   `makeEventSourceTarget`'s target. The SDK sends its own values when it has them. Before, such a default could
   replace the context, ETag or event id.
+- The Jersey streaming client's error for an answer that is not an event stream no longer quotes its Content-Type,
+  which a server or proxy can fill with the URL.
+- The example todo servers (Jersey, Quarkus and Spring Boot) refuse to start with a server-evaluated API key. They
+  serve many users, and a server-evaluated key is for one user only, so they need a client-evaluated key.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

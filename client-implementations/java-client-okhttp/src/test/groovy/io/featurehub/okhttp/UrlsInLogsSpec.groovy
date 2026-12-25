@@ -60,6 +60,10 @@ class UrlsInLogsSpec extends Specification {
           case 'a page with the URL':
             return new MockResponse().setResponseCode(200).setHeader('Content-Type', 'text/html')
               .setBody("<html>Not found: ${leak()}</html>")
+          case 'a 503 whose status text and Content-Type are the URL':
+            return new MockResponse().setStatus("HTTP/1.1 503 ${leak()}").setHeader('Content-Type', "text/html; url=${leak()}")
+          case 'a 200 whose Content-Type is the URL':
+            return new MockResponse().setResponseCode(200).setHeader('Content-Type', "text/html; url=${leak()}")
           case 'the URL in an array':
             if (streaming) return stream("event: features\ndata: [\"${leak()}\"]\n\nevent: feature\ndata: \"${leak()}\"\n\n")
             return json("[\"${leak()}\"]")
@@ -143,6 +147,7 @@ class UrlsInLogsSpec extends Specification {
     where:
       [connect, how] << [['streaming', 'active polling', 'passive polling', 'snapshot'],
                          ['features', 'rejected', 'failing to connect', 'a page with the URL', 'the URL in an array',
+                          'a 503 whose status text and Content-Type are the URL', 'a 200 whose Content-Type is the URL',
                           'a feature with the URL as its key']].combinations()
   }
 
@@ -191,6 +196,6 @@ class UrlsInLogsSpec extends Specification {
     then:
       leaked(errors) == []
     where:
-      how << ['features', 'rejected', 'failing to connect', 'refused']
+      how << ['features', 'rejected', 'failing to connect', 'refused', 'a 503 whose status text and Content-Type are the URL']
   }
 }

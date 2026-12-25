@@ -195,6 +195,20 @@ class RolloutStrategyVectorsSpec extends Specification {
   // --- rollout-strategies.yaml 2.1.0 ---
 
   @Unroll
+  def "2.1.5 SEMANTIC_VERSION.range: INCLUDES #range for #supplied is #result"() {
+    expect:
+      evaluate('SEMANTIC_VERSION', 'INCLUDES', [range], [supplied]) == result
+    where:
+      range                    | supplied     || result
+      // build metadata is ignored, after a partial version too
+      '^1.2+build'             | '1.3.0'      || true
+      '^1.2+build'             | '2.0.0'      || false
+      // with an alternative that is any version, the range is *, which has no pre-releases
+      '* || >=1.2.3-beta'      | '1.2.3-beta' || false
+      '>=0.0.0 || >=1.2.3-beta' | '1.2.3-beta' || false
+  }
+
+  @Unroll
   def "invalid_date_vectors: #d is not a date-time, so it is dropped and NOT_EQUALS does not match either"() {
     expect:
       !evaluate('DATETIME', 'EQUALS', [d], [d])

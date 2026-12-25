@@ -95,7 +95,8 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   // FeatureHub (a source that is not a store) has sent a full set for the current context, so a store's copy at the
   // version held with another key or type is out of date (repository.out_of_date_store). Guarded by applyLock
   private boolean sourceSetForContext;
-  // FeatureHub has sent a full set, whatever the context: a YAML store's features are then ignored
+  // FeatureHub has sent a full set, whatever the context, or in read-only mode the shared store has: a YAML store's
+  // features are then ignored
   // (feature-store.yaml yaml.store.after_featurehub). Guarded by applyLock
   private boolean sourceSetEver;
   // while applyForContext holds applyLock: what is told to listeners once it is released
@@ -539,7 +540,9 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       }
     }
 
-    if (fromSource) {
+    // FeatureHub's set, or in read-only mode the shared store's, which is the only source and gives its sets forced
+    // (feature-store.yaml yaml.store.after_featurehub, read_only.repository.full_sets)
+    if (fromSource || (force && !YAML_STORE_SOURCE.equals(source))) {
       sourceSetEver = true;
     }
 

@@ -78,7 +78,8 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
       if (type == null || type.trim().isEmpty()) {
         response.getHeaders().putSingle("Content-Type", SseFeature.SERVER_SENT_EVENTS);
       } else if (!MediaType.valueOf(type).isCompatible(SseFeature.SERVER_SENT_EVENTS_TYPE)) {
-        throw new IOException("FeatureHub Edge answered with " + type + ", not an event stream");
+        // not the type itself: a server's Content-Type can repeat the URL (featurehub_edge.request_url.in_logs)
+        throw new IOException("FeatureHub Edge did not answer with an event stream");
       }
     }
   }

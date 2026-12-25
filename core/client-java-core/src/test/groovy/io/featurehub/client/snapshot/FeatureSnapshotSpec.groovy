@@ -46,6 +46,9 @@ class FeatureSnapshotSpec extends Specification {
         '[{"id":"00000000-0000-4000-8000-00000000000a","key":"ling","version":1,"type":"TOFU"}]',
         '[{"key":"ling","version":1,"type":"STRING"}]',
         '[12]',
+        // a version that is not a number refuses the whole snapshot, the valid feature beside it too (2.5.1)
+        '[' + ling + ',{"id":"00000000-0000-4000-8000-00000000000b","key":"orm","version":"kwong","type":"STRING"}]',
+        '[' + ling + ',{"id":"00000000-0000-4000-8000-00000000000b","key":"orm","version":"5","type":"STRING"}]',
       ]
   }
 

@@ -68,6 +68,10 @@ class UrlsInLogsSpec extends Specification {
         return [status: 401, type: 'text/plain', body: "not allowed: ${leak()}"]
       case 'a page with the URL':
         return [status: 200, type: 'text/html', body: "<html>Not found: ${leak()}</html>"]
+      case 'a 503 whose status text and Content-Type are the URL':
+        return [status: 503, reason: leak(), type: "text/html; url=${leak()}", body: '']
+      case 'a 200 whose Content-Type is the URL':
+        return [status: 200, type: "text/html; url=${leak()}", body: '']
       case 'the URL in an array':
         if (streaming) return stream("event: features\ndata: [\"${leak()}\"]\n\nevent: feature\ndata: \"${leak()}\"\n\n")
         return json("[\"${leak()}\"]")
@@ -97,7 +101,7 @@ class UrlsInLogsSpec extends Specification {
       def answer = response(method)
       def bytes = answer.body.toString().getBytes('UTF-8')
       def out = socket.outputStream
-      out.write(("HTTP/1.1 ${answer.status} X\r\nContent-Type: ${answer.type}\r\nContent-Length: ${bytes.length}\r\n" +
+      out.write(("HTTP/1.1 ${answer.status} ${answer.reason ?: "X"}\r\nContent-Type: ${answer.type}\r\nContent-Length: ${bytes.length}\r\n" +
         "Connection: close\r\n\r\n").getBytes('UTF-8'))
       out.write(bytes)
       out.flush()
@@ -176,6 +180,7 @@ class UrlsInLogsSpec extends Specification {
     where:
       [connect, how] << [['streaming', 'active polling', 'passive polling', 'snapshot'],
                          ['features', 'rejected', 'failing to connect', 'a page with the URL', 'the URL in an array',
+                          'a 503 whose status text and Content-Type are the URL', 'a 200 whose Content-Type is the URL',
                           'a feature with the URL as its key']].combinations()
   }
 
@@ -224,6 +229,6 @@ class UrlsInLogsSpec extends Specification {
     then:
       leaked(errors) == []
     where:
-      how << ['features', 'rejected', 'failing to connect', 'refused']
+      how << ['features', 'rejected', 'failing to connect', 'refused', 'a 503 whose status text and Content-Type are the URL']
   }
 }
