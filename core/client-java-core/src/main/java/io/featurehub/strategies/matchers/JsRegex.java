@@ -6,16 +6,30 @@ import org.jetbrains.annotations.Nullable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * rollout-strategies.yaml matchers.regex: a strategy's pattern is JavaScript's, with no flags, and this writes it for
  * Java's engine, which reads many things differently (matchers.regex_vectors). For example [^] is any character and []
- * none; \s and \S are JavaScript's white space; . excludes only \n, \r, \u2028 and \u2029; \b is ASCII; $ is the end of
- * the text only; an escaped letter that means nothing in JavaScript (\Z, \a, \h, \Q, \p) is the letter; a { that starts
- * no quantifier is itself; in a class, a hyphen next to a class escape is itself, and [ and && are themselves. What
+ * none; \s and \S are JavaScript's white space; . excludes only \n, \r, U+2028 and U+2029; \b is ASCII; $ is the
+ * end of the text only; an escaped letter that means nothing in JavaScript (\Z, \a, \h, \Q, \p) is the letter; a {
+ * that starts no quantifier is itself; in a class, a hyphen next to a class escape is itself, and [ and && are
+ * themselves; a back reference to a group that took no part in the match matches nothing, where Java's fails. What
  * JavaScript rejects (a possessive quantifier, inline flags, an atomic group, a range out of order, an unclosed group)
  * gives null, and never matches.
+ * <p>
+ * Known differences that are left:
+ * <ul>
+ * <li>Java reads an emoji (a surrogate pair) as one character, and JavaScript without flags as two.</li>
+ * <li>In a look-behind, Java can run one unlimited repeat of a character, (?&lt;=a+), but not two, nor a repeated group,
+ * a lazy repeat, {n,} or a back reference. It refuses most of those, and gets some wrong, so all of them are refused
+ * here and never match.</li>
+ * <li>JavaScript forgets what a group matched at each repetition of what is around it, and when an alternative with it
+ * fails; Java can keep it, so a back reference to such a group, as in (?:(a)|b)*\1, can differ.</li>
+ * <li>What only the newest JavaScript engines accept never matches: (?i:a), and two groups of the same name.</li>
+ * </ul>
  */
 final class JsRegex {
   private JsRegex() {}
@@ -36,7 +50,7 @@ final class JsRegex {
     }
   }
 
-  /** @return the pattern for Java, or null if JavaScript rejects it */
+  /** @return the pattern for Java, or null if JavaScript rejects it or Java can't run it */
   static @Nullable String toJava(@NotNull String pattern) {
     try {
       return new Translator(pattern).translate();
@@ -47,22 +61,49 @@ final class JsRegex {
 
   private enum Group { PLAIN, LOOKAHEAD, LOOKBEHIND }
 
+  /** a group that is open, with its number in the pattern and in Java's if it is a capturing one, otherwise 0 */
+  private static final class Open {
+    final Group kind;
+    final int number;
+    final int javaNumber;
+    // a look-behind with an unlimited repeat in it
+    boolean unlimited;
+
+    Open(Group kind, int number, int javaNumber) {
+      this.kind = kind;
+      this.number = number;
+      this.javaNumber = javaNumber;
+    }
+  }
+
   private static final class Translator {
     private final String p;
     private final StringBuilder out = new StringBuilder();
+    // how many capturing groups there are, and the number of each named one
     private final int captures;
+    private final Map<String, Integer> names = new HashMap<>();
     private final boolean named;
+    // whether anything refers back to a group: only then does a group need the marker described at openCapture
+    private final boolean backreferences;
+    // the number each of the pattern's groups has in the Java pattern, and that of its marker, once it is closed
+    private final Map<Integer, Integer> closed = new HashMap<>();
+    private final Map<Integer, Integer> markers = new HashMap<>();
+    private final Deque<Open> groups = new ArrayDeque<>();
+    private int opened;
+    private int javaGroups;
     private int i;
     // the last thing written can take a quantifier
     private boolean quantifiable;
     // the last thing written was a quantifier, and whether it has been made lazy
     private boolean afterQuantifier;
     private boolean lazy;
+    // the last quantifier written has no upper limit
+    private boolean unlimited;
 
     Translator(String p) {
       this.p = p;
       int count = 0;
-      boolean hasNames = false;
+      boolean hasEscapedDigit = false;
       boolean inClass = false;
 
       for (int k = 0; k < p.length(); k++) {
@@ -70,6 +111,7 @@ final class JsRegex {
 
         if (c == '\\') {
           k++;
+          hasEscapedDigit |= !inClass && k < p.length() && p.charAt(k) >= '1' && p.charAt(k) <= '9';
         } else if (inClass) {
           inClass = c != ']';
         } else if (c == '[') {
@@ -79,18 +121,23 @@ final class JsRegex {
             count++;
           } else if (p.startsWith("(?<", k) && !p.startsWith("(?<=", k) && !p.startsWith("(?<!", k)) {
             count++;
-            hasNames = true;
+
+            final int close = p.indexOf('>', k + 3);
+
+            if (close < 0 || !validName(p.substring(k + 3, close)) ||
+              names.put(p.substring(k + 3, close), count) != null) {
+              throw new Invalid();
+            }
           }
         }
       }
 
       this.captures = count;
-      this.named = hasNames;
+      this.named = !names.isEmpty();
+      this.backreferences = named || hasEscapedDigit;
     }
 
     String translate() {
-      final Deque<Group> groups = new ArrayDeque<>();
-
       while (i < p.length()) {
         final char c = p.charAt(i);
 
@@ -128,10 +175,11 @@ final class JsRegex {
               throw new Invalid();
             }
 
-            out.append(')');
+            final Open group = groups.pop();
+            closeGroup(group);
             i++;
             // a lookahead may take a quantifier (Annex B), a lookbehind may not
-            mark(groups.pop() != Group.LOOKBEHIND);
+            mark(group.kind != Group.LOOKBEHIND);
             continue;
           case '.':
             atom(ANY_BUT_LINE_END);
@@ -174,7 +222,7 @@ final class JsRegex {
     private void quantifier(String q) {
       if (afterQuantifier) {
         // only one ? after a quantifier, which makes it lazy: a++, a*+, a{2}+ and a+?? are errors in JavaScript
-        if (!q.equals("?") || lazy) {
+        if (!q.equals("?") || lazy || (unlimited && lookbehind() != null)) {
           throw new Invalid();
         }
 
@@ -187,10 +235,35 @@ final class JsRegex {
         throw new Invalid(); // nothing to repeat
       }
 
+      unlimited = q.equals("*") || q.equals("+") || q.endsWith(",}");
+
+      if (unlimited) {
+        final Open behind = lookbehind();
+
+        if (behind != null && (q.length() > 1 || out.charAt(out.length() - 1) == ')' || behind.unlimited)) {
+          throw new Invalid(); // see the known differences
+        }
+
+        if (behind != null) {
+          behind.unlimited = true;
+        }
+      }
+
       out.append(q);
       quantifiable = false;
       afterQuantifier = true;
       lazy = false;
+    }
+
+    // the look-behind whose length what is written here adds to, or null: a look-ahead inside one adds nothing
+    private Open lookbehind() {
+      for (Open group : groups) { // the innermost first
+        if (group.kind != Group.PLAIN) {
+          return group.kind == Group.LOOKBEHIND ? group : null;
+        }
+      }
+
+      return null;
     }
 
     // the end of {n}, {n,} or {n,m} starting at i, or -1 if there is none there: then { is itself
@@ -198,7 +271,7 @@ final class JsRegex {
       int k = i + 1;
       final int start = k;
 
-      while (k < p.length() && Character.isDigit(p.charAt(k))) {
+      while (k < p.length() && isDigit(p.charAt(k))) {
         k++;
       }
 
@@ -212,7 +285,7 @@ final class JsRegex {
       if (p.charAt(k) == ',') {
         final int maxStart = ++k;
 
-        while (k < p.length() && Character.isDigit(p.charAt(k))) {
+        while (k < p.length() && isDigit(p.charAt(k))) {
           k++;
         }
 
@@ -230,12 +303,10 @@ final class JsRegex {
       return k + 1;
     }
 
-    private Group openGroup() {
+    private Open openGroup() {
       if (!p.startsWith("(?", i)) {
-        out.append('(');
         i++;
-        mark(false);
-        return Group.PLAIN;
+        return openCapture();
       }
 
       final Group group;
@@ -251,14 +322,10 @@ final class JsRegex {
         group = Group.LOOKBEHIND;
         length = 4;
       } else if (p.startsWith("(?<", i)) {
-        final int close = p.indexOf('>', i + 3);
-
-        if (close < 0 || !validName(p.substring(i + 3, close))) {
-          throw new Invalid();
-        }
-
-        group = Group.PLAIN;
-        length = close + 1 - i;
+        // the name was checked by the constructor. Java's names can't have a _, a $ or a letter outside ASCII, so the
+        // group is written without it
+        i = p.indexOf('>', i) + 1;
+        return openCapture();
       } else {
         throw new Invalid(); // inline flags, atomic groups and the like
       }
@@ -266,15 +333,41 @@ final class JsRegex {
       out.append(p, i, i + length);
       i += length;
       mark(false);
-      return group;
+      return new Open(group, 0, 0);
+    }
+
+    /**
+     * In JavaScript a back reference to a group that took no part in the match matches nothing, and in Java it fails.
+     * So where there are back references, a group ends with an empty one that shows whether it took part:
+     * (a|b) is written ((?:a|b)()), and \1 is then (?:\1|(?!\2)).
+     */
+    private Open openCapture() {
+      out.append(backreferences ? "((?:" : "(");
+      mark(false);
+      return new Open(Group.PLAIN, ++opened, ++javaGroups);
+    }
+
+    private void closeGroup(Open group) {
+      if (group.number > 0 && backreferences) {
+        out.append(")())");
+        javaGroups++;
+        closed.put(group.number, group.javaNumber);
+        markers.put(group.number, javaGroups);
+      } else {
+        out.append(')');
+      }
     }
 
     private boolean validName(String name) {
-      if (name.isEmpty() || !Character.isLetter(name.charAt(0))) {
+      if (name.isEmpty()) {
         return false;
       }
 
-      return name.chars().allMatch(Character::isLetterOrDigit);
+      final int first = name.codePointAt(0);
+      return (first == '$' || first == '_' || Character.isUnicodeIdentifierStart(first)) &&
+        name.codePoints().allMatch(c ->
+          c == '$' || c == '\u200c' || c == '\u200d' ||
+            (Character.isUnicodeIdentifierPart(c) && !Character.isIdentifierIgnorable(c)));
     }
 
     // an escape outside a class, starting at the backslash
@@ -308,11 +401,13 @@ final class JsRegex {
           if (named) {
             final int close = p.indexOf('>', i);
 
-            if (!p.startsWith("<", i) || close < 0) {
+            final Integer number = !p.startsWith("<", i) || close < 0 ? null : names.get(p.substring(i + 1, close));
+
+            if (number == null) {
               throw new Invalid();
             }
 
-            atom("\\k" + p.substring(i, close + 1));
+            reference(number);
             i = close + 1;
           } else {
             atom("k");
@@ -320,7 +415,7 @@ final class JsRegex {
           return;
         default:
           if (e >= '1' && e <= '9') {
-            backreference(e);
+            numberedReference(e);
             return;
           }
 
@@ -329,10 +424,10 @@ final class JsRegex {
     }
 
     // \1 to \9 and on: a backreference if there are that many groups, otherwise an octal escape or the digits
-    private void backreference(char first) {
+    private void numberedReference(char first) {
       int k = i;
 
-      while (k < p.length() && Character.isDigit(p.charAt(k))) {
+      while (k < p.length() && isDigit(p.charAt(k))) {
         k++;
       }
 
@@ -341,13 +436,23 @@ final class JsRegex {
 
       if (number <= captures) {
         i = k;
-        // in a group, so a digit after it isn't read as part of the number, and a quantifier applies to it
-        atom("(?:\\" + number + ")");
+        reference(number);
         return;
       }
 
       i--;
       atom(literal(character(p.charAt(i++))));
+    }
+
+    private void reference(int number) {
+      if (lookbehind() != null) {
+        throw new Invalid();
+      }
+
+      // a group that is still open, or comes later, has matched nothing yet
+      atom(closed.containsKey(number)
+        ? "(?:\\" + closed.get(number) + "|(?!\\" + markers.get(number) + "))"
+        : "(?:)");
     }
 
     /**
@@ -396,6 +501,11 @@ final class JsRegex {
       }
     }
 
+    // JavaScript's digits, not Unicode's
+    private boolean isDigit(char c) {
+      return c >= '0' && c <= '9';
+    }
+
     private boolean isOctal(char c) {
       return c >= '0' && c <= '7';
     }
@@ -419,7 +529,7 @@ final class JsRegex {
       }
 
       for (int k = i; k < i + count; k++) {
-        if (Character.digit(p.charAt(k), 16) < 0) {
+        if (p.charAt(k) > 127 || Character.digit(p.charAt(k), 16) < 0) {
           return false;
         }
       }
@@ -471,8 +581,18 @@ final class JsRegex {
           return new Item((char) 0, (char) 0, e);
         case 'b':
           return new Item('\b', '\b', (char) 0);
-        case '-':
-          return new Item('-', '-', (char) 0);
+        case 'k':
+          if (named) {
+            throw new Invalid();
+          }
+          return new Item('k', 'k', (char) 0);
+        case 'c':
+          // in a class, a control escape may also be a digit or _ (Annex B)
+          if (i < p.length() && (isDigit(p.charAt(i)) || p.charAt(i) == '_')) {
+            final char control = (char) (p.charAt(i++) % 32);
+            return new Item(control, control, (char) 0);
+          }
+          // falls through
         default: {
           final char ch = character(e);
           return new Item(ch, ch, (char) 0);
