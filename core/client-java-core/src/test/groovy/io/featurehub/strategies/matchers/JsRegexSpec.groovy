@@ -2,6 +2,9 @@ package io.featurehub.strategies.matchers
 
 import spock.lang.Specification
 
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+
 /**
  * JavaScript's patterns beyond the spec's regex_vectors (SpecVectorsSpec). Unless a comment says otherwise, every result
  * here is what new RegExp(pattern).test(supplied) gives in Node, with an invalid pattern as false.
@@ -37,6 +40,17 @@ class JsRegexSpec extends Specification {
       '^(?<$f>orm)\\k<$f>$'          | 'ormorm'    || true
       '^(?<ชื่อ>หลิง)\\k<ชื่อ>$'         | 'หลิงหลิง'    || true
       '^(?<a>o)?\\k<a>rm$'           | 'rm'        || true
+      '^(?<\\u0061>x)\\k<a>$'         | 'xx'        || true
+      '^(?<a>x)\\k<\\u0061>$'         | 'xx'        || true
+      '^(?<\\u{61}b>x)\\k<a\\u{062}>$' | 'xx'       || true
+      '^(?<\\ud835\\udc9c>x)\\k<\\u{1d49c}>$' | 'xx' || true
+      '(?<\\u0031a>x)'                | 'x'         || false
+      '(?<\\u{110000}>x)'             | 'x'         || false
+      '(?<\\ud835>x)'                 | 'x'         || false
+      '(?<\\u{d835}\\u{dc9c}>x)'      | 'x'         || false
+      '(?<\\u61>x)'                   | 'x'         || false
+      '(?<\\x61>x)'                   | 'x'         || false
+      '(?<a>x)(?<\\u0061>y)'          | 'xy'        || false
       '(?<1a>orm)'                   | 'orm'       || false
       '(?<>orm)'                     | 'orm'       || false
       '(?<a>orm)\\k<b>'              | 'ormorm'    || false
@@ -129,9 +143,75 @@ class JsRegexSpec extends Specification {
       '(?<!c|.b+@)x'        | 'czbzb@x'
   }
 
+  def "a back reference to a group a look-behind may capture differently is refused, where Java's answer was not JavaScript's: #pattern on #supplied"() {
+    expect: "never matches: JavaScript's answer is the last column, and Java gave the opposite"
+      JsRegex.toJava(pattern) == null
+      !StringConditionals.found(pattern, supplied)
+    where:
+      pattern                       | supplied  || javaScript
+      '(?<=(\\w+))-\\1'             | 'ab-ab'   || true
+      '(?<=(\\w+))-\\1'             | 'ab-b'    || false
+      '(?<=(l+))i\\1'               | 'llil'    || false
+      '(?<=(?<ling>l+))i\\k<ling>'  | 'llil'    || false
+      '(?<=(l{1,3}))i\\1'           | 'lllil'   || false
+      '(?<=(l?l))i\\1'              | 'llil'    || false
+      // the group itself has one length, but where it is in the look-behind varies
+      '(?<=(\\w)m*)-\\1'            | 'orm-r'   || true
+      // alternatives of different lengths, with nothing repeated
+      '(?<=(li|i))n\\1'             | 'linli'   || true
+      // a repeated group keeps its last repetition: the first one of the text in JavaScript, which goes backwards
+      '(?<=(\\w){2})m\\1'           | 'ormo'    || true
+      // in a look-behind that a look-behind or look-ahead is in
+      '(?<=(?<=(l+))i)n\\1'         | 'llinl'   || false
+      // what a look-ahead in a look-behind refers to has been captured in one and not yet in the other
+      '(?<=(l)(?=\\1))i'            | 'li'      || true
+  }
+
+  def "a back reference to a group in a look-behind of one length, or in any negative look-around, is run as JavaScript's: #pattern on #supplied is #result"() {
+    expect:
+      StringConditionals.found(pattern, supplied) == result
+    where:
+      pattern                   | supplied    || result
+      '(?<=(\\w))-\\1'          | 'orm-m'     || true
+      '(?<=(\\w))-\\1'          | 'orm-o'     || false
+      '(?<=(l)(i))n\\2\\1'       | 'linil'     || true
+      '(?<=(?<orm>o.m))-\\k<orm>' | 'orm-orm'   || true
+      '(\\w)(?<=l+)-\\1'        | 'll-l'      || true
+      '(?=(l+))\\1i'            | 'lli'       || true
+      // what matched in a negative one is forgotten, so the back reference matches nothing
+      '(?<!(l))\\1$'            | 'liing'     || true
+      '(?<!(l))i\\1$'           | 'lioi'      || true
+      '(?<!(l+))i\\1$'          | 'llioi'     || true
+      '(?!(o))r\\1$'            | 'or'        || true
+      '(?!(l))\\1i'             | 'lli'       || true
+  }
+
   def "a value too long for Java's engine does not match, and raises no error"() {
     expect:
       !StringConditionals.found('^(l|i|n|g)*!$', 'ling' * 100_000)
+  }
+
+  // Node would take hours over these, so this is the SDK's own answer
+  def "a match that takes too long is given up, and does not match: #pattern"() {
+    expect: "an answer in time: a match can't be interrupted, so it runs in a thread that can be left behind"
+      !CompletableFuture.supplyAsync { StringConditionals.found(pattern, supplied) }.get(10, TimeUnit.SECONDS)
+    where:
+      pattern            | supplied
+      'Q(a+)+\\1E'       | 'Q' + 'a' * 60
+      '\\Q(a+)+\\1\\E'   | 'Q' + 'a' * 60
+      '^(l|i|li)*\\1!$'  | 'li' * 40
+  }
+
+  def "an ordinary pattern on a long value is not given up: #pattern"() {
+    expect:
+      StringConditionals.found(pattern, supplied) == result
+    where:
+      pattern            | supplied                       || result
+      '\\Q(a+)+\\E'      | 'Q' + 'a' * 2_000 + 'E'        || true
+      'orm$'             | 'ling ' * 200_000 + 'orm'      || true
+      'l.*orm$'          | 'ling ' * 400 + 'orm'          || true
+      '^.*kwong.*orm$'   | 'kwong ' * 500 + 'orm'         || true
+      '\\s+orm$'         | ' ' * 2_000 + 'ling orm'       || true
   }
 
   def "a pattern is compiled once and reused, one that never matches included"() {
