@@ -1,5 +1,6 @@
 package io.featurehub.client.jersey;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.FeatureHubEnvironment;
 import io.featurehub.client.FeatureUpdateResult;
@@ -64,7 +65,7 @@ public class TestSDKClient implements TestApi {
 
       return FeatureUpdateResult.fromStatus(response.status, response.retryAfter);
     } catch (Exception e) {
-      log.warn("[featurehub-sdk] unable to update {}: {}", featureKey, e.getMessage());
+      log.warn("[featurehub-sdk] unable to update {}: {}", SafeLog.key(featureKey), SafeLog.error(e));
       return FeatureUpdateResult.networkFailure();
     }
   }

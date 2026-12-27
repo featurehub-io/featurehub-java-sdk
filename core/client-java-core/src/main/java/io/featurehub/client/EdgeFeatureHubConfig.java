@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.usage.UsageAdapter;
 import io.featurehub.client.usage.UsageEvent;
 import io.featurehub.client.usage.UsageEventWithFeature;
@@ -451,7 +452,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
       try {
         edge.poll();
       } catch (RuntimeException e) {
-        log.warn("[featurehub-sdk] a passive refresh failed, using the features held", e);
+        log.warn("[featurehub-sdk] a passive refresh failed ({}), using the features held", SafeLog.error(e));
       }
     }
   }
@@ -466,7 +467,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
       // a mistake in the configuration fails, rather than leaving a config that is never ready
       throw e;
     } catch (Exception e) {
-      log.warn("Failed to initialize FeatureHub client", e);
+      log.warn("[featurehub-sdk] failed to initialise the FeatureHub client: {}", SafeLog.error(e));
     }
   }
 
@@ -810,7 +811,7 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
       try {
         store.close();
       } catch (Exception e) {
-        log.warn("[featurehub-sdk] unable to close a shared store", e);
+        log.warn("[featurehub-sdk] unable to close a shared store: {}", SafeLog.error(e));
       }
     });
     sharedStores.clear();

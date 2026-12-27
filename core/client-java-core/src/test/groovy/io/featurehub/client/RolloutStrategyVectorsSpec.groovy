@@ -195,6 +195,20 @@ class RolloutStrategyVectorsSpec extends Specification {
   // --- rollout-strategies.yaml 2.1.0 ---
 
   @Unroll
+  def "2.1.5 SEMANTIC_VERSION.range: INCLUDES #range for #supplied is #result"() {
+    expect:
+      evaluate('SEMANTIC_VERSION', 'INCLUDES', [range], [supplied]) == result
+    where:
+      range                    | supplied     || result
+      // build metadata is ignored, after a partial version too
+      '^1.2+build'             | '1.3.0'      || true
+      '^1.2+build'             | '2.0.0'      || false
+      // with an alternative that is any version, the range is *, which has no pre-releases
+      '* || >=1.2.3-beta'      | '1.2.3-beta' || false
+      '>=0.0.0 || >=1.2.3-beta' | '1.2.3-beta' || false
+  }
+
+  @Unroll
   def "invalid_date_vectors: #d is not a date-time, so it is dropped and NOT_EQUALS does not match either"() {
     expect:
       !evaluate('DATETIME', 'EQUALS', [d], [d])
@@ -319,6 +333,25 @@ class RolloutStrategyVectorsSpec extends Specification {
       '^\\P{L}$'       | '1'               || false
       '^\\k$'          | 'k'               || true
       '^\\k<a>$'       | 'k<a>'            || true
+      'a(?<=a)?'       | 'a'               || false
+      'a(?=b)?'        | 'a'               || true
+      // rollout-strategies.yaml 2.1.3: \\k<name> with a named group, and \\x and \\u without their hex digits
+      '^(?<a>x)\\k<a>$' | 'xx'            || true
+      '^\\x$'          | 'x'               || true
+      '^\\x4$'         | 'x4'              || true
+      '^\\x41$'        | 'A'               || true
+      '^\\u$'          | 'u'               || true
+      '^\\u12$'        | 'u12'             || true
+      '^\\u0041$'      | 'A'               || true
+      // rollout-strategies.yaml 2.1.4: \\u{2} is u repeated, in a class it is its letters, and after \\\\ u is a letter
+      '^\\u{2}$'       | 'uu'              || true
+      '^[\\u{2}]$'     | '2'               || true
+      '^\\\\u{2}$'     | '\\uu'           || true
+      // matchers.regex allows these three to differ where the SDK documents it, as README.adoc does: Java reads an
+      // emoji as one character, where JavaScript reads its two UTF-16 units
+      '^.$'            | '\uD83C\uDF4D'   || true
+      '^..$'           | '\uD83C\uDF4D'   || false
+      '^[\uD83C\uDF4D]$' | '\uD83C\uDF4D' || true
   }
 
   @Unroll

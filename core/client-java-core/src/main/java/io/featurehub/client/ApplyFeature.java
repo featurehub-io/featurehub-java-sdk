@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.FeatureRolloutStrategy;
 import io.featurehub.sse.model.FeatureRolloutStrategyAttribute;
 import io.featurehub.sse.model.RolloutStrategyAttributeConditional;
@@ -82,7 +83,7 @@ public class ApplyFeature {
         if (percentage == null || !newPercentageKey.equals(percentageKey)) {
           percentageKey = newPercentageKey;
           percentage = percentageCalculator.determineClientPercentage(percentageKey, featureValueId);
-          log.trace("percentage for {} on {} calculated at {}", percentageKey, key, percentage);
+          log.trace("percentage for {} calculated at {}", SafeLog.key(key), percentage);
         }
 
         // percentage only strategies stack, one with attributes compares against its own percentage alone

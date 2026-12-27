@@ -1,5 +1,6 @@
 package io.featurehub.client.snapshot;
 
+import io.featurehub.client.ClientFeatureRepository;
 import io.featurehub.client.EvaluatedFeature;
 import io.featurehub.client.EvaluationContextMapper;
 import io.featurehub.client.FeatureHubConfig;
@@ -121,7 +122,9 @@ public class FeatureSnapshotStore implements RawUpdateFeatureListener {
     if (SOURCE.equals(source)) return;
 
     synchronized (lock) {
-      replace(features);
+      // copy.out_of_date_store: what another store sent may be a copy from before a rename the repository kept, so
+      // the copy is the repository's features, which are applied by then
+      replace(ClientFeatureRepository.STORE_SOURCES.contains(source) ? SnapshotSupport.heldFeatures(repository) : features);
       ready = true;
     }
   }
@@ -131,6 +134,12 @@ public class FeatureSnapshotStore implements RawUpdateFeatureListener {
     if (SOURCE.equals(source) || feature.getId() == null) return;
 
     synchronized (lock) {
+      if (ClientFeatureRepository.STORE_SOURCES.contains(source)) {
+        // copy.out_of_date_store, as for a full set
+        replace(SnapshotSupport.heldFeatures(repository));
+        return;
+      }
+
       final FeatureState held = copy.get(feature.getId());
 
       // featurehub-protocol.yaml repository.update_rule: the copy is by id, so a renamed feature replaces itself

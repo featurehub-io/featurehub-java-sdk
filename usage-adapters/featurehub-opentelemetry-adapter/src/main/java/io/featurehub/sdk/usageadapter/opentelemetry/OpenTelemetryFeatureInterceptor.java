@@ -1,5 +1,6 @@
 package io.featurehub.sdk.usageadapter.opentelemetry;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.ExtendedFeatureValueInterceptor;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
@@ -88,7 +89,8 @@ public class OpenTelemetryFeatureInterceptor implements ExtendedFeatureValueInte
 
     String decodedValue = FhubBaggage.decode(parsed.get(key));
 
-    log.trace("otel-baggage interceptor: key='{}' decoded='{}'", key, decodedValue);
+    // the value is not logged (featurehub-protocol.yaml featurehub_edge.request_url.in_logs)
+    log.trace("otel-baggage interceptor: found {}", SafeLog.key(key));
 
     return new ValueMatch(true,
         Conversion.toTypedValue(rawFeature == null ? null : rawFeature.getType(),

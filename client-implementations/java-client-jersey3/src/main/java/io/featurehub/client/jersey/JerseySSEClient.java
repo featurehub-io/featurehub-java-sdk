@@ -1,5 +1,6 @@
 package io.featurehub.client.jersey;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.edge.BlockingStreamEdgeService;
@@ -77,7 +78,8 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
       if (type == null || type.trim().isEmpty()) {
         response.getHeaders().putSingle("Content-Type", SseFeature.SERVER_SENT_EVENTS);
       } else if (!MediaType.valueOf(type).isCompatible(SseFeature.SERVER_SENT_EVENTS_TYPE)) {
-        throw new IOException("FeatureHub Edge answered with " + type + ", not an event stream");
+        // not the type itself: a server's Content-Type can repeat the URL (featurehub_edge.request_url.in_logs)
+        throw new IOException("FeatureHub Edge did not answer with an event stream");
       }
     }
   }
@@ -97,25 +99,33 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
   protected EventInput makeEventSource(@Nullable String header, @Nullable String lastEventId) {
     final StreamingConnectionTracker.Connection<Stream> connection = connecting.get();
     final String url = connection == null ? EdgeRequest.streamingUrl(config, "0") : streamingUrl(connection);
-    Invocation.Builder request = makeEventSourceTarget(client, url).request();
+    // last, so a filter on the target's client can't replace the protocol headers
+    Invocation.Builder request = ProtocolHeadersFilter.last(makeEventSourceTarget(client, url)).request();
+    final Map<String, String> headers;
 
     if (connection != null) {
-      for (Map.Entry<String, String> h : streamingHeaders(connection, SdkVersion.sdkVersionHeader(SDK)).entrySet()) {
-        request = request.header(h.getKey(), h.getValue());
-      }
+      headers = streamingHeaders(connection, SdkVersion.sdkVersionHeader(SDK));
     } else {
+      headers = new java.util.LinkedHashMap<>();
+
       if (header != null) {
-        request = request.header("x-featurehub", header);
+        headers.put("x-featurehub", header);
       }
 
       if (lastEventId != null) {
-        request = request.header("Last-Event-ID", lastEventId);
+        headers.put("Last-Event-ID", lastEventId);
       }
 
-      request = request.header("X-SDK", SdkVersion.sdkVersionHeader(SDK));
+      headers.put("X-SDK", SdkVersion.sdkVersionHeader(SDK));
     }
 
-    log.trace("[featurehub-sdk] connecting to {}", url);
+    for (Map.Entry<String, String> h : headers.entrySet()) {
+      request = request.header(h.getKey(), h.getValue());
+    }
+
+    request = ProtocolHeadersFilter.mark(request, headers);
+
+    log.trace("[featurehub-sdk] connecting to {}", SafeLog.url(url));
 
     return request.get(EventInput.class);
   }
@@ -184,7 +194,7 @@ public class JerseySSEClient extends BlockingStreamEdgeService {
       try {
         client.close();
       } catch (Exception e) {
-        log.trace("[featurehub-sdk] failed to close client", e);
+        log.trace("[featurehub-sdk] failed to close client: {}", SafeLog.error(e));
       }
     });
   }

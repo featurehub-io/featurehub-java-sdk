@@ -1,5 +1,6 @@
 package io.featurehub.client.jersey;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.EdgeService;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.FeatureHubEnvironment;
@@ -132,7 +133,7 @@ public class SnapshotClient implements EdgeService {
       try {
         client.close();
       } catch (Exception e) {
-        log.trace("[featurehub-sdk] failed to close client", e);
+        log.trace("[featurehub-sdk] failed to close client: {}", SafeLog.error(e));
       }
     }
   }

@@ -365,6 +365,23 @@ class EdgeFeatureHubConfigSpec extends Specification {
       (ctx as ClientEvalFeatureContext).edgeService instanceof NoopEdgeService
   }
 
+  def "noop mode, with no host and key, takes any number of users: the one-user rule is for server-evaluated keys"() {
+    given:
+      def noop = new EdgeFeatureHubConfig()
+    when:
+      def ling = noop.newContext().userKey('ling').build().get(1, java.util.concurrent.TimeUnit.SECONDS)
+      def orm = noop.newContext().userKey('orm').build().get(1, java.util.concurrent.TimeUnit.SECONDS)
+      def anonymous = noop.newContext().build().get(1, java.util.concurrent.TimeUnit.SECONDS)
+    then:
+      noExceptionThrown()
+      !ling.is(orm)
+      ling.feature('kwong_pastry').flag == null
+      orm.feature('kwong_pastry').flag == null
+      anonymous.feature('kwong_pastry').flag == null
+    cleanup:
+      noop.close()
+  }
+
   def "noop mode does not require a ServiceLoader EdgeService on the classpath"() {
     given:
       def noop = new EdgeFeatureHubConfig()

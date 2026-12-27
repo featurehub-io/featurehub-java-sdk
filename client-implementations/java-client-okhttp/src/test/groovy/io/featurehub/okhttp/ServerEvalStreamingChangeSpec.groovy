@@ -147,6 +147,23 @@ class ServerEvalStreamingChangeSpec extends Specification {
       config.readiness == Readiness.Ready
   }
 
+  def "direct-context-change-overtaken: streaming, once the newest change's features arrive no change waits for an earlier one's answer"() {
+    given:
+      def ctx = freePlanIsReady()
+      delays['trial'] = 4000L
+    when: "the trial plan is asked for, then the paid plan, whose answer comes at once"
+      def first = ctx.attr('plan', 'trial').build()
+      Thread.sleep(200)
+      def start = System.currentTimeMillis()
+      def second = ctx.attr('plan', 'paid').build()
+      second.get(5, TimeUnit.SECONDS)
+      first.get(5, TimeUnit.SECONDS)
+    then: "both finish once the paid plan's features are held, long before the trial's answer would have come"
+      System.currentTimeMillis() - start < 2000
+      ctx.feature('whose').string == 'paid'
+      config.readiness == Readiness.Ready
+  }
+
   def "direct-context-change-overtaken: streaming, a change whose request failed and is waiting to be retried waits for the newer change's features"() {
     given:
       def ctx = freePlanIsReady()

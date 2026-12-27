@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.usage.FeatureHubUsageValue;
 import io.featurehub.client.usage.UsageEvent;
 import java.math.BigDecimal;
@@ -125,8 +126,8 @@ class BaseClientContext implements InternalContext {
     final HashMap<String, List<String>> attrCopy = new HashMap<>(attributes);
     final String userKey = usageUserKey();
 
-    log.trace("recording usage for value {}, userKey: {}, attributes: {}",
-      value, userKey, attrCopy);
+    // the user's context and the value are not logged (featurehub_edge.request_url.in_logs)
+    log.trace("recording usage for {}", value.getFeatureState() == null ? "a feature" : SafeLog.key(value.getFeatureState().getKey()));
 
     repository.used(value, attrCopy, userKey);
   }

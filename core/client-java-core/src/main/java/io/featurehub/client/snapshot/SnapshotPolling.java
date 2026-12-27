@@ -3,6 +3,7 @@ package io.featurehub.client.snapshot;
 import io.featurehub.client.FeatureStateUtils;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.edge.EdgeRequest;
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.SSEResultState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -100,7 +101,9 @@ public class SnapshotPolling {
       headers.put("Accept", "application/json");
 
       customHeaders.get().forEach((name, value) -> {
-        if (!(etag != null && name.equalsIgnoreCase("If-None-Match")) && !name.equalsIgnoreCase("Accept")) {
+        // client.request.headers.precedence: the application's own If-None-Match is never sent, ETag or not: a 304 to a
+        // first request would leave the client with no features
+        if (!name.equalsIgnoreCase("If-None-Match") && !name.equalsIgnoreCase("Accept")) {
           headers.put(name, value);
         }
       });
@@ -227,8 +230,8 @@ public class SnapshotPolling {
   }
 
   public void failure(@NotNull Request request, @NotNull Throwable e) {
-    log.warn("[featurehub-sdk] unable to fetch features: {}", e.getMessage());
-    log.trace("[featurehub-sdk] snapshot failure", e);
+    // an HTTP client's error often has the URL, so only its kind is logged (featurehub_edge.request_url.in_logs)
+    log.warn("[featurehub-sdk] unable to fetch features from {}: {}", SafeLog.url(baseUrl), SafeLog.error(e));
   }
 
   public long currentIntervalMs() {

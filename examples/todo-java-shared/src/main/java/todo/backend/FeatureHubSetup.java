@@ -26,13 +26,27 @@ public final class FeatureHubSetup {
 
   public static @NotNull EdgeFeatureHubConfig config() {
     if (FeatureHubEnvironment.get(FeatureHubEnvironment.EDGE_URL) != null) {
-      return EdgeFeatureHubConfig.fromEnvironment();
+      return requireClientEvaluated(EdgeFeatureHubConfig.fromEnvironment());
     }
 
-    final EdgeFeatureHubConfig config = new EdgeFeatureHubConfig(
+    final EdgeFeatureHubConfig config = requireClientEvaluated(new EdgeFeatureHubConfig(
       FeatureHubConfig.getRequiredConfig("feature-service.host"),
-      FeatureHubConfig.getRequiredConfig("feature-service.api-key"));
+      FeatureHubConfig.getRequiredConfig("feature-service.api-key")));
     legacyMode(config);
+    return config;
+  }
+
+  /**
+   * The todo server handles requests for many users, so it needs a client-evaluated key: a server-evaluated key is for
+   * one user, always (featurehub-protocol.yaml providers.context_change.single_context.one_user). It refuses to start
+   * with one.
+   */
+  public static @NotNull EdgeFeatureHubConfig requireClientEvaluated(@NotNull EdgeFeatureHubConfig config) {
+    if (config.isServerEvaluation()) {
+      throw new IllegalStateException("the todo server handles many users, so it needs a client-evaluated API key "
+        + "(one with a *): a server-evaluated key is for one user");
+    }
+
     return config;
   }
 

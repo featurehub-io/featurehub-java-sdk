@@ -1,0 +1,201 @@
+package io.featurehub.okhttp
+
+import io.featurehub.client.EdgeFeatureHubConfig
+import io.featurehub.client.FeatureHubEnvironment
+import io.featurehub.sse.model.FeatureStateUpdate
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import spock.lang.Specification
+import spock.lang.Unroll
+
+import java.time.Duration
+import java.util.concurrent.TimeUnit
+
+/**
+ * featurehub-protocol.yaml featurehub_edge.request_url.in_logs, conformance urls-in-logs, over HTTP: with every log
+ * level recorded, a host with a user, password and query of its own, an API key and a user's context. Streaming,
+ * polling, a snapshot request and an update, each succeeding, rejected, failing to connect and given a URL okhttp
+ * refuses, and FeatureHub answering with the URL in its body. Neither the logs nor any error has any of them.
+ */
+class UrlsInLogsSpec extends Specification {
+  static final String PASSWORD = 'chago-secret'
+  static final String TOKEN = 'tofu-token'
+  static final String KEY_SECRET = 'kornaphat-secret-key'
+  static final String API_KEY = "a1b2c3d4-0000-4000-8000-000000000001/${KEY_SECRET}"
+  static final String CONTEXT_VALUE = 'lingling-secret'
+  static final List<String> SECRETS = [PASSWORD, TOKEN, KEY_SECRET, CONTEXT_VALUE]
+
+  MockWebServer server = new MockWebServer()
+  LogRecorder recorder
+  EdgeFeatureHubConfig config
+  volatile String answer
+  volatile String mode
+
+  String leak() {
+    return "http://kwong:${PASSWORD}@127.0.0.1:${server.port}/features/${API_KEY}?token=${TOKEN}&userkey=${CONTEXT_VALUE}"
+  }
+
+  String featureWithUrlKey() {
+    return "{\"id\": \"00000000-0000-4000-8000-00000000000a\", \"key\": \"${leak()}\", \"version\": 1, \"type\": \"BOOLEAN\", \"value\": true}"
+  }
+
+  def setup() {
+    recorder = new LogRecorder().start()
+    server.dispatcher = new Dispatcher() {
+      @Override
+      MockResponse dispatch(RecordedRequest request) {
+        def streaming = mode == 'streaming'
+        def feature = '{"id": "00000000-0000-4000-8000-00000000000b", "key": "uni", "version": 1, "type": "BOOLEAN", "value": true}'
+
+        switch (answer) {
+          case 'features':
+            if (request.method == 'PUT') return new MockResponse().setResponseCode(200)
+            if (streaming) return stream("event: features\ndata: [${feature}]\n\n")
+            if (mode == 'snapshot') return json("{\"sha\": \"s1\", \"features\": [${feature}]}")
+            return json("[{\"id\": \"a1b2c3d4-0000-4000-8000-000000000001\", \"features\": [${feature}]}]")
+          case 'rejected':
+            return new MockResponse().setResponseCode(401).setBody("not allowed: ${leak()}")
+          case 'a page with the URL':
+            return new MockResponse().setResponseCode(200).setHeader('Content-Type', 'text/html')
+              .setBody("<html>Not found: ${leak()}</html>")
+          case 'a 503 whose status text and Content-Type are the URL':
+            return new MockResponse().setStatus("HTTP/1.1 503 ${leak()}").setHeader('Content-Type', "text/html; url=${leak()}")
+          case 'a 200 whose Content-Type is the URL':
+            return new MockResponse().setResponseCode(200).setHeader('Content-Type', "text/html; url=${leak()}")
+          case 'the URL in an array':
+            if (streaming) return stream("event: features\ndata: [\"${leak()}\"]\n\nevent: feature\ndata: \"${leak()}\"\n\n")
+            return json("[\"${leak()}\"]")
+          case 'a feature with the URL as its key':
+            if (streaming) return stream("event: features\ndata: [${featureWithUrlKey()}]\n\nevent: feature\ndata: ${featureWithUrlKey()}\n\n")
+            if (mode == 'snapshot') return json("{\"sha\": \"${leak()}\", \"features\": [${featureWithUrlKey()}]}")
+            return json("[{\"id\": \"a1b2c3d4-0000-4000-8000-000000000001\", \"features\": [${featureWithUrlKey()}]}]")
+        }
+
+        return new MockResponse().setResponseCode(500)
+      }
+    }
+    server.start()
+  }
+
+  static MockResponse json(String body) {
+    new MockResponse().setResponseCode(200).setHeader('Content-Type', 'application/json').setBody(body)
+  }
+
+  static MockResponse stream(String body) {
+    new MockResponse().setResponseCode(200).setHeader('Content-Type', 'text/event-stream').setBody(body)
+  }
+
+  def cleanup() {
+    config?.close()
+    recorder.stop()
+    FeatureHubEnvironment.setSource(null)
+    server.shutdown()
+  }
+
+  int closedPort() {
+    def closed = new MockWebServer()
+    closed.start()
+    def port = closed.port
+    closed.shutdown()
+    return port
+  }
+
+  String host(String how) {
+    def port = how == 'failing to connect' ? closedPort() : server.port
+    return "http://kwong:${PASSWORD}@127.0.0.1:${port}?token=${TOKEN}"
+  }
+
+  List<String> leaked(List<Throwable> errors) {
+    def texts = errors.collect { e ->
+      def all = []
+      def t = e
+      while (t != null && all.size() < 10) { all << t.toString(); t = t.cause }
+      all.join('\n')
+    }
+
+    return recorder.leaks(SECRETS) + texts.findAll { text -> SECRETS.any { text.contains(it) } }
+  }
+
+  @Unroll
+  def "#connect, #how: neither the logs nor any error has the password, the query, the context or the key"() {
+    given:
+      mode = connect
+      answer = how
+      def errors = []
+    when:
+      try {
+        if (connect == 'snapshot') {
+          config = EdgeFeatureHubConfig.forFeaturesUrl("http://kwong:${PASSWORD}@127.0.0.1:${how == 'failing to connect' ? closedPort() : server.port}/api/features?token=${TOKEN}")
+          config.restActive(60)
+        } else {
+          config = new EdgeFeatureHubConfig(host(how), API_KEY)
+          if (connect == 'streaming') config.streaming()
+          else if (connect == 'active polling') config.restActive(60)
+          else config.restPassive(60)
+        }
+
+        config.newContext().userKey(CONTEXT_VALUE).attr('plan', 'free').build().get(2, TimeUnit.SECONDS)
+        config.repository.getFeat('uni').flag
+      } catch (Exception e) {
+        errors << e
+      }
+      Thread.sleep(200)
+    then:
+      leaked(errors) == []
+    where:
+      [connect, how] << [['streaming', 'active polling', 'passive polling', 'snapshot'],
+                         ['features', 'rejected', 'failing to connect', 'a page with the URL', 'the URL in an array',
+                          'a 503 whose status text and Content-Type are the URL', 'a 200 whose Content-Type is the URL',
+                          'a feature with the URL as its key']].combinations()
+  }
+
+  @Unroll
+  def "#connect, given a URL okhttp refuses: neither the logs nor any error has the password, the query or the key"() {
+    given:
+      mode = connect
+      def errors = []
+    when:
+      try {
+        if (connect == 'snapshot') {
+          config = EdgeFeatureHubConfig.forFeaturesUrl("http://kwong:${PASSWORD}@isaan host:1/api/features?token=${TOKEN}")
+          config.restActive(60)
+        } else {
+          config = new EdgeFeatureHubConfig("http://kwong:${PASSWORD}@isaan host:1?token=${TOKEN}", API_KEY)
+          if (connect == 'streaming') config.streaming()
+          else config.restActive(60)
+        }
+
+        config.newContext().userKey(CONTEXT_VALUE).build().get(2, TimeUnit.SECONDS)
+      } catch (Exception e) {
+        errors << e
+      }
+      Thread.sleep(200)
+    then:
+      leaked(errors) == []
+    where:
+      connect << ['streaming', 'active polling', 'snapshot']
+  }
+
+  @Unroll
+  def "an update, #how: neither the logs nor any error has the password, the query or the key"() {
+    given:
+      answer = how
+      config = new EdgeFeatureHubConfig(how == 'refused' ? "http://kwong:${PASSWORD}@isaan host:1?token=${TOKEN}" : host(how), API_KEY)
+      def client = new TestClient(config, Duration.ofMillis(500))
+      def errors = []
+    when:
+      try {
+        client.setFeatureState(API_KEY, 'juad', new FeatureStateUpdate().value(true))
+      } catch (Exception e) {
+        errors << e
+      } finally {
+        client.close()
+      }
+    then:
+      leaked(errors) == []
+    where:
+      how << ['features', 'rejected', 'failing to connect', 'refused', 'a 503 whose status text and Content-Type are the URL']
+  }
+}

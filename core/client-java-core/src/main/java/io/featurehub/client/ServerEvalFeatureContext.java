@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -154,7 +155,7 @@ public class ServerEvalFeatureContext extends BaseClientContext {
         // the config was closed, which ends the wait
         Thread.currentThread().interrupt();
       } catch (ExecutionException e) {
-        log.error("Failed to update", e);
+        log.error("[featurehub-sdk] failed to change the context: {}", SafeLog.error(e));
         future.completeExceptionally(e);
         return;
       }

@@ -3,6 +3,7 @@ package io.featurehub.sdk.yaml;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.InternalFeatureRepository;
 import io.featurehub.client.utils.JsonText;
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.FeatureState;
 import io.featurehub.sse.model.FeatureValueType;
 import java.math.BigDecimal;
@@ -107,7 +108,7 @@ public class LocalYamlFeatureStore {
         try {
           return new BigDecimal(value.toString());
         } catch (NumberFormatException e) {
-          log.warn("'{}' is {}, which is not a number a feature can have, so it has no value", key, value);
+          log.warn("the value of {} is not a number a feature can have, so it has no value", SafeLog.key(key));
           return null;
         }
       case STRING:
@@ -116,11 +117,11 @@ public class LocalYamlFeatureStore {
         try {
           return JsonText.write(repository.getJsonObjectMapper(), value);
         } catch (Exception e) {
-          log.warn("Unable to turn the value of '{}' into JSON", key, e);
+          log.warn("Unable to turn the value of {} into JSON: {}", SafeLog.key(key), SafeLog.error(e));
           return null;
         }
       default:
-        log.warn("Unhandled FeatureValueType {} for key '{}'", type, key);
+        log.warn("Unhandled FeatureValueType {} for key {}", type, SafeLog.key(key));
         return null;
     }
   }

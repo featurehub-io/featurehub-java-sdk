@@ -1,5 +1,6 @@
 package io.featurehub.client;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.sse.model.FeatureValueType;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -193,7 +194,7 @@ public class FeatureStateBase<K> implements FeatureState<K> {
         repository.applyFeature(
           fs.getStrategies(), feature.key, idOf(fs), context);
 
-      log.trace("feature is {}", applied);
+      log.trace("feature {} matched: {}", SafeLog.key(feature.key), applied.isMatched());
       if (applied.isMatched()) {
         final EvaluatedFeature result = EvaluatedFeature.from(fs, applied.getValue(), applied.getStrategyId());
 
@@ -210,7 +211,7 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     if (context != null) {
       context.used(value);
     } else {
-      log.trace("calling repository used with  {}", value);
+      log.trace("calling repository used with {}", SafeLog.key(feature.key));
       repository.used(value, null, null);
     }
 
@@ -230,7 +231,8 @@ public class FeatureStateBase<K> implements FeatureState<K> {
       return (value == null) || value.isNull() ? null : (value.getValue() instanceof BigDecimal ? ((BigDecimal)value.getValue())
         : new BigDecimal(value.getValue().toString()));
     } catch (Exception e) {
-      log.warn("Attempting to convert {} to BigDecimal fails as is not a number", value);
+      // its value is not logged: a damaged answer can have a URL there (featurehub_edge.request_url.in_logs)
+      log.warn("[featurehub-sdk] the value of {} is not a number", SafeLog.key(feature.key));
       return null; // ignore conversion failures
     }
   }
@@ -247,7 +249,8 @@ public class FeatureStateBase<K> implements FeatureState<K> {
     try {
       return rawJson == null ? null : repository.getJsonObjectMapper().readValue(rawJson, type);
     } catch (IOException e) {
-      log.warn("Failed to parse JSON", e);
+      // the decoder's error can quote the value, so only its kind is logged
+      log.warn("[featurehub-sdk] unable to read the JSON value of {}: {}", SafeLog.key(feature.key), SafeLog.error(e));
       return null;
     }
   }

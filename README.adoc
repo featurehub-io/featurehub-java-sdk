@@ -505,6 +505,10 @@ There are several preset strategies rules we track specifically: `user key`, `co
 
 FeatureHub SDK will match your users according to those rules, so you need to provide attributes to match on in the SDK:
 
+NOTE: A `regex` rule is a JavaScript regular expression, which the SDK translates for Java. One difference remains:
+JavaScript reads a character outside the Basic Multilingual Plane (an emoji, say) as two characters, and Java as one.
+So `^.$` matches a single emoji in Java but not in JavaScript, and `^..$` the other way round.
+
 **Sending preset attributes:**
 
 Provide the following attribute to support `userKey` rule:

@@ -10,6 +10,7 @@ import io.featurehub.sse.model.FeatureRolloutStrategy;
 import io.featurehub.sse.model.SSEResultState;
 import io.featurehub.strategies.matchers.MatcherRegistry;
 import io.featurehub.strategies.percentage.PercentageMumurCalculator;
+import io.featurehub.client.utils.SafeLog;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -66,6 +67,8 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     }
   }
 
+  static final String YAML_STORE_SOURCE = "local-yaml-store";
+
   private static final Logger log = LoggerFactory.getLogger(ClientFeatureRepository.class);
   // feature-key, feature-state
   private final Map<String, FeatureStateBase<?>> features = new ConcurrentHashMap<>();
@@ -89,6 +92,13 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private long contextChanges;
   // between a change of context and its first full set (repository.update_rule_new_context). Guarded by applyLock
   private boolean awaitingContextSet;
+  // FeatureHub (a source that is not a store) has sent a full set for the current context, so a store's copy at the
+  // version held with another key or type is out of date (repository.out_of_date_store). Guarded by applyLock
+  private boolean sourceSetForContext;
+  // FeatureHub has sent a full set, whatever the context, or in read-only mode the shared store has: a YAML store's
+  // features are then ignored
+  // (feature-store.yaml yaml.store.after_featurehub). Guarded by applyLock
+  private boolean sourceSetEver;
   // while applyForContext holds applyLock: what is told to listeners once it is released
   private final ThreadLocal<List<Runnable>> deferred = new ThreadLocal<>();
   private final List<Callback<Readiness>> readinessListeners = new CopyOnWriteArrayList<>();
@@ -273,6 +283,8 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
         this.contextHeader = contextHeader;
         contextChanges++;
         awaitingContextSet = true;
+        // out_of_date_store.context_change: the rule starts again until FeatureHub's set for the new context
+        sourceSetForContext = false;
       }
 
       return contextChanges;
@@ -406,9 +418,19 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       return;
     }
 
+    if (unreadableStoreSet(states, source)) {
+      return;
+    }
+
     final Runnable tell;
 
     synchronized (applyLock) {
+      if (sourceSetEver && YAML_STORE_SOURCE.equals(source)) {
+        // as a full set it would remove every feature not in the file, and FeatureHub may not send them again
+        log.warn("[featurehub-sdk] ignoring the features of a local YAML store loaded after FeatureHub sent its features");
+        return;
+      }
+
       tell = applyFeaturesLocked(states, force, source);
     }
 
@@ -426,7 +448,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       final RawListener listener = rawUpdateFeatureListeners.get(store);
       final List<io.featurehub.sse.model.FeatureState> states = features.apply(listener == null ? -1 : listener.sent);
 
-      if (states == null) {
+      if (states == null || unreadableStoreSet(states, source)) {
         return false;
       }
 
@@ -458,11 +480,39 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     // a full set from the source, not a store's, replaces a held feature with its key and another id
     final boolean fromSource = !STORE_SOURCES.contains(source);
 
-    for (io.featurehub.sse.model.FeatureState fs : oneForEachKey(states, fromSource)) {
+    final List<io.featurehub.sse.model.FeatureState> chosen = oneForEachKey(states, fromSource);
+    // repository.out_of_date_store: the features held that this store's set has an out of date copy of are kept, under
+    // their keys, and the set counts as containing them. Another feature the set has under a kept one's new key is
+    // ignored, whatever the versions and order (key_in_use)
+    final Set<UUID> kept = new HashSet<>();
+    final Map<String, UUID> keptKeys = new HashMap<>();
+
+    if (!fromSource && !force && sourceSetForContext) {
+      for (io.featurehub.sse.model.FeatureState fs : chosen) {
+        final FeatureStateBase<?> holder = fs == null ? null : outOfDateCopyOf(fs);
+
+        if (holder != null) {
+          kept.add(fs.getId());
+          keys.add(holder.feature.key);
+
+          if (!holder.feature.key.equals(fs.getKey())) {
+            keptKeys.put(holder.feature.key, fs.getId());
+          }
+        }
+      }
+    }
+
+    for (io.featurehub.sse.model.FeatureState fs : chosen) {
       // an invalid feature is not applied, and its key counts as not in the set
       if (validFeature(fs, source)) {
-        keys.add(fs.getKey());
         valid.add(fs);
+
+        if (kept.contains(fs.getId())
+            || (keptKeys.containsKey(fs.getKey()) && !keptKeys.get(fs.getKey()).equals(fs.getId()))) {
+          continue;
+        }
+
+        keys.add(fs.getKey());
         changed = updateFeatureInternal(fs, force || replaceAll, fromSource, source) || changed;
       }
     }
@@ -484,6 +534,16 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
     if (!contextChangedMeanwhile) {
       awaitingContextSet = false;
+
+      if (fromSource) {
+        sourceSetForContext = true;
+      }
+    }
+
+    // FeatureHub's set, or in read-only mode the shared store's, which is the only source and gives its sets forced
+    // (feature-store.yaml yaml.store.after_featurehub, read_only.repository.full_sets)
+    if (fromSource || (force && !YAML_STORE_SOURCE.equals(source))) {
+      sourceSetEver = true;
     }
 
     synchronized (stateLock) {
@@ -539,9 +599,32 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
    * featurehub-protocol.yaml encoding.feature_state.required_fields: a feature without a key, a version or a type is
    * invalid and skipped.
    */
+  /**
+   * feature-store.yaml repository_rules store-set-with-nothing-valid: what a store read that has entries, but not one
+   * valid feature ([{}] or [null], say), is unreadable, not an empty set. It is not applied, and the features held stay.
+   */
+  private static boolean unreadableStoreSet(
+      @NotNull List<io.featurehub.sse.model.FeatureState> states, @NotNull String source) {
+    if (!STORE_SOURCES.contains(source) || states.isEmpty()) {
+      return false;
+    }
+
+    for (io.featurehub.sse.model.FeatureState fs : states) {
+      if (fs != null && fs.getKey() != null && fs.getVersion() != null && fs.getType() != null) {
+        return false;
+      }
+    }
+
+    log.warn("[featurehub-sdk] ignoring what {} read: it has {} entries and not one valid feature", source, states.size());
+    return true;
+  }
+
   private boolean validFeature(@Nullable io.featurehub.sse.model.FeatureState fs, @NotNull String source) {
     if (fs == null || fs.getKey() == null || fs.getVersion() == null || fs.getType() == null) {
-      log.warn("[featurehub-sdk] ignoring an invalid feature (no key, version or type) from {}: {}", source, fs);
+      // only its key and version, and those only if valid: a damaged answer can have a URL in any field
+      // (featurehub_edge.request_url.in_logs)
+      log.warn("[featurehub-sdk] ignoring an invalid feature (no key, version or type) from {}: key {}, version {}",
+        source, fs == null ? "none" : SafeLog.key(fs.getKey()), fs == null ? "none" : SafeLog.version(fs.getVersion()));
       return false;
     }
 
@@ -690,14 +773,15 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     try {
       listener.accept(value);
     } catch (Exception e) {
-      log.error("[featurehub-sdk] a listener failed when told {}", value, e);
+      // the application's own error is logged as it is, but not what it was told, which can hold a feature's value
+      log.error("[featurehub-sdk] a listener failed", e);
     }
   }
 
   @Override
   public void deleteFeature(
       @NotNull io.featurehub.sse.model.FeatureState readValue, @NotNull String source) {
-    log.trace("received delete feature {} from {}", readValue.getKey(), source);
+    log.trace("received delete feature {} from {}", SafeLog.key(readValue.getKey()), source);
 
     // only one of them is needed
     if (readValue.getKey() == null && readValue.getId() == null) {
@@ -784,7 +868,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       @NotNull io.featurehub.sse.model.FeatureState featureState,
       boolean force,
       @NotNull String source) {
-    log.trace("received update feature {} from {}", featureState.getKey(), source);
+    log.trace("received update feature {} from {}", SafeLog.key(featureState.getKey()), source);
 
     if (!validFeature(featureState, source)) {
       return false;
@@ -794,7 +878,9 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
     synchronized (applyLock) {
       // until the new context's full set, the previous context's features are served (update_rule_new_context.until_then)
-      changed = !(awaitingContextSet && hasReceivedInitialState) && updateFeatureInternal(featureState, force, false, source);
+      changed = !(awaitingContextSet && hasReceivedInitialState)
+        && !(!force && sourceSetForContext && STORE_SOURCES.contains(source) && outOfDateCopyOf(featureState) != null)
+        && updateFeatureInternal(featureState, force, false, source);
       queueForRawListenersLocked(l -> l.updateFeature(featureState, source), source);
     }
 
@@ -935,6 +1021,27 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     return true;
   }
 
+  /**
+   * repository.out_of_date_store: a store's feature whose id is held at the same version with another key or type,
+   * once FeatureHub has sent a full set for the current context. Must hold applyLock.
+   *
+   * @return the holder of the feature it is an out of date copy of, or null
+   */
+  private @Nullable FeatureStateBase<?> outOfDateCopyOf(@NotNull io.featurehub.sse.model.FeatureState fs) {
+    if (fs.getId() == null || fs.getKey() == null) {
+      return null;
+    }
+
+    final FeatureStateBase<?> holder = featuresById.get(fs.getId());
+    final io.featurehub.sse.model.FeatureState held = holder == null ? null : holder.feature.fs;
+
+    if (held == null || versionOf(held) != versionOf(fs)) {
+      return null;
+    }
+
+    return !holder.feature.key.equals(fs.getKey()) || held.getType() != fs.getType() ? holder : null;
+  }
+
   private static long versionOf(@NotNull io.featurehub.sse.model.FeatureState fs) {
     return fs.getVersion() == null ? -1 : fs.getVersion();
   }
@@ -985,7 +1092,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       try {
         handler.run();
       } catch (RuntimeException e) {
-        log.warn("[featurehub-sdk] failed to ask for features on reading {}", key, e);
+        log.warn("[featurehub-sdk] failed to ask for features on reading {}: {}", SafeLog.key(key), SafeLog.error(e));
       }
     }
   }

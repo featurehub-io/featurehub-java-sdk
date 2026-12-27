@@ -1,5 +1,6 @@
 package io.featurehub.okhttp;
 
+import io.featurehub.client.utils.SafeLog;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.FeatureUpdateResult;
 import io.featurehub.client.TestApi;
@@ -53,23 +54,29 @@ public class TestClient implements TestApi {
     try {
       data = FeatureUpdates.body(mapper, featureStateUpdate);
     } catch (IOException e) {
-      log.error("[featurehub-sdk] unable to write the update for {}", featureKey, e);
+      log.error("[featurehub-sdk] unable to write the update for {}: {}", SafeLog.key(featureKey), SafeLog.error(e));
       return FeatureUpdateResult.networkFailure();
     }
 
     final String url = FeatureUpdates.url(config, apiKey, featureKey);
-    log.trace("feature update url: {}", url);
+    log.trace("[featurehub-sdk] feature update url: {}", SafeLog.url(url));
 
-    final Request.Builder reqBuilder = createRequestBuilder()
-      .url(url)
-      .put(RequestBody.create(data, JSON));
+    final Request.Builder reqBuilder;
+
+    try {
+      reqBuilder = createRequestBuilder().url(url).put(RequestBody.create(data, JSON));
+    } catch (IllegalArgumentException e) {
+      // okhttp refuses the URL, and its error quotes it (request_url.in_logs)
+      log.warn("[featurehub-sdk] unable to update {}: {}", SafeLog.key(featureKey), SafeLog.error(e));
+      return FeatureUpdateResult.networkFailure();
+    }
 
     FeatureUpdates.headers(config, SdkVersion.sdkVersionHeader("Java-OKHTTP")).forEach(reqBuilder::header);
 
     try (Response response = client.newCall(reqBuilder.build()).execute()) {
       return FeatureUpdateResult.fromStatus(response.code(), response.header("Retry-After"));
     } catch (IOException e) {
-      log.warn("[featurehub-sdk] unable to update {}: {}", featureKey, e.getMessage());
+      log.warn("[featurehub-sdk] unable to update {}: {}", SafeLog.key(featureKey), SafeLog.error(e));
       return FeatureUpdateResult.networkFailure();
     }
   }

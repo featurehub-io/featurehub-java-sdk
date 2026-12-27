@@ -47,18 +47,21 @@ class SnapshotPollingSpec extends Specification {
       SnapshotPolling.attributes('shop=a%26b%2Cc%20d') == [shop: ['a&b', 'c d']]
   }
 
-  def "a 200 is loaded as a full set and its ETag sent next time; a custom If-None-Match gives way to it"() {
+  def "snapshot-client-if-none-match: a 200 is loaded and its ETag sent next time; the application's own #name is never sent"() {
     given:
-      def p = polling(true, 'https://my.app/features', ['If-None-Match': '"mine"', 'X-Gateway': 'orm'])
+      def p = polling(true, 'https://my.app/features', [(name): '"mine"', 'X-Gateway': 'orm'])
       def first = p.request()
     when:
       p.response(first, 200, '"e1"', body)
     then:
-      first.headers['If-None-Match'] == '"mine"'
+      !first.headers.keySet().any { it.equalsIgnoreCase('If-None-Match') }
       first.headers['Accept'] == 'application/json'
       1 * repo.updateFeatures({ it*.key == ['ling'] }, 'featurehub-edge')
       p.request().headers['If-None-Match'] == '"e1"'
       p.request().headers['X-Gateway'] == 'orm'
+      p.request().headers.keySet().findAll { it.equalsIgnoreCase('If-None-Match') } == ['If-None-Match'] as Set
+    where:
+      name << ['If-None-Match', 'if-none-match']
   }
 
   def "headers are read for each request, so a renewed token is sent"() {
