@@ -21,7 +21,8 @@ import org.slf4j.LoggerFactory;
 
 class BaseClientContext implements InternalContext {
   private static final Logger log = LoggerFactory.getLogger(BaseClientContext.class);
-  protected final EdgeService edgeService;
+  // a server evaluated context is given the connection that replaces a closed one (transport.replaced_connection)
+  protected volatile EdgeService edgeService;
 
   public static final String USER_KEY = "userkey";
   public static final String SESSION_KEY = "session";

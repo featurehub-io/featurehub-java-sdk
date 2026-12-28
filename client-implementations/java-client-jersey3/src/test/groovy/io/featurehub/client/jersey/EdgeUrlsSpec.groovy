@@ -213,6 +213,30 @@ class EdgeUrlsSpec extends Specification {
       how << ['polling', 'streaming', 'updating']
   }
 
+  def "request-urls.path-escapes: the escapes in the host's path are sent byte for byte when #how"() {
+    given:
+      config = new EdgeFeatureHubConfig(host() + '/a%7eb%7E%2d', LING_KEY)
+      def updater = null
+    when:
+      if (how == 'polling') {
+        config.restPassive(180)
+        config.init(5, TimeUnit.SECONDS)
+      } else if (how == 'streaming') {
+        config.streaming()
+        config.init()
+      } else {
+        updater = new TestSDKClient(config)
+        updater.updateFeature('ling', new FeatureStateUpdate().lock(false))
+      }
+      def target = firstRequest(how == 'updating' ? 'PUT' : 'GET').target
+    then:
+      target.startsWith('/a%7eb%7E%2d/features')
+    cleanup:
+      updater?.close()
+    where:
+      how << ['polling', 'streaming', 'updating']
+  }
+
   static final String FIXTURE_EDGE = 'https://edge.example.com'
   static final String FIXTURE_SNAPSHOT = 'https://my.app'
 

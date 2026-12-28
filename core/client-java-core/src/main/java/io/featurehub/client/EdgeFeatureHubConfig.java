@@ -28,6 +28,8 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @NotNull
   private final String realtimeUrl;
   private final boolean serverEvaluation;
+  // a connection has been made: one made after it replaces it (transport.replaced_connection). Guarded by edgeLock
+  private boolean edgeMade;
   @NotNull
   private final String edgeUrl;
   @NotNull
@@ -446,14 +448,42 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
    * features held are used: it never fails the read (featurehub-protocol.yaml polling_transport.failed_refresh).
    */
   private void passiveRefresh() {
-    final EdgeService edge = edgeService;
+    EdgeService edge = edgeService;
+    final ServerEvalFeatureContext context = serverEvalFeatureContext;
 
-    if (edgeType == EdgeType.REST_PASSIVE && edge != null && !closed) {
-      try {
-        edge.poll();
-      } catch (RuntimeException e) {
-        log.warn("[featurehub-sdk] a passive refresh failed ({}), using the features held", SafeLog.error(e));
+    // a server evaluated key asks only with the user's context: a read before it has been given makes no request
+    // (featurehub-protocol.yaml providers.initialisation.first_request, conformance first-request-has-context)
+    if (serverEvaluation && (context == null || !context.contextGiven())) {
+      return;
+    }
+
+    if (edgeType != EdgeType.REST_PASSIVE || closed) {
+      return;
+    }
+
+    if (edge == null) {
+      // the connection was closed and replaced by a passive one: a read through a context made before makes it
+      // (featurehub-protocol.yaml transport.replaced_connection.carry_on). Never the first connection: init() does that
+      if (!edgeMade) {
+        return;
       }
+
+      try {
+        edge = edge();
+      } catch (ConfigurationClosedException e) {
+        return;
+      }
+
+      // a server evaluated key's new connection has just asked with the user's context
+      if (serverEvaluation) {
+        return;
+      }
+    }
+
+    try {
+      edge.poll();
+    } catch (RuntimeException e) {
+      log.warn("[featurehub-sdk] a passive refresh failed ({}), using the features held", SafeLog.error(e));
     }
   }
 
@@ -505,13 +535,23 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     }
   }
 
-  /** The edge service, made if there is none yet. Never once closed. */
+  /**
+   * The edge service, made if there is none yet. Never once closed. One made to replace a closed connection is given
+   * the server evaluated context, which carries on with it (featurehub-protocol.yaml transport.replaced_connection
+   * .carry_on).
+   */
   private @NotNull EdgeService edge() {
     synchronized (edgeLock) {
       checkClosed();
 
       if (edgeService == null) {
         edgeService = loadEdgeService(repository).get();
+
+        if (edgeMade && serverEvalFeatureContext != null) {
+          serverEvalFeatureContext.connectionReplaced(edgeService);
+        }
+
+        edgeMade = true;
       }
 
       return edgeService;

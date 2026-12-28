@@ -70,8 +70,8 @@ class UrlsInLogsSpec extends Specification {
         return [status: 200, type: 'text/html', body: "<html>Not found: ${leak()}</html>"]
       case 'a 503 whose status text and Content-Type are the URL':
         return [status: 503, reason: leak(), type: "text/html; url=${leak()}", body: '']
-      case 'a 200 whose Content-Type is the URL':
-        return [status: 200, type: "text/html; url=${leak()}", body: '']
+      case 'a 200 whose status text and Content-Type are the URL':
+        return [status: 200, reason: leak(), type: "text/html; url=${leak()}", body: '']
       case 'the URL in an array':
         if (streaming) return stream("event: features\ndata: [\"${leak()}\"]\n\nevent: feature\ndata: \"${leak()}\"\n\n")
         return json("[\"${leak()}\"]")
@@ -180,7 +180,7 @@ class UrlsInLogsSpec extends Specification {
     where:
       [connect, how] << [['streaming', 'active polling', 'passive polling', 'snapshot'],
                          ['features', 'rejected', 'failing to connect', 'a page with the URL', 'the URL in an array',
-                          'a 503 whose status text and Content-Type are the URL', 'a 200 whose Content-Type is the URL',
+                          'a 503 whose status text and Content-Type are the URL', 'a 200 whose status text and Content-Type are the URL',
                           'a feature with the URL as its key']].combinations()
   }
 

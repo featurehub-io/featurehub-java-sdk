@@ -90,6 +90,9 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   // how many times it has changed: a request for a, then b, then a again is still for an earlier context
   // (transport.context_of_features.changed_back). Guarded by applyLock
   private long contextChanges;
+  // the context change (contextChanges) whose full set has arrived, -1 if none has since one was made. Guarded by
+  // applyLock
+  private long setArrivedForContext = -1;
   // between a change of context and its first full set (repository.update_rule_new_context). Guarded by applyLock
   private boolean awaitingContextSet;
   // FeatureHub (a source that is not a store) has sent a full set for the current context, so a store's copy at the
@@ -346,9 +349,18 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
   @Override
   public void contextChanging() {
-    synchronized (stateLock) {
-      // never NotReady: the old features are still held and evaluated until the new context's arrive
-      queueBroadcastLocked(changeReadinessLocked(readiness == Readiness.Ready ? Readiness.Stale : readiness), null);
+    synchronized (applyLock) {
+      // a request made as the context changed (a passive read on another thread, say) has already brought its full
+      // set: nothing is awaited, and going Stale would have the context asked for again (polling_transport
+      // .one_connection)
+      if (contextChanges > 0 && setArrivedForContext == contextChanges) {
+        return;
+      }
+
+      synchronized (stateLock) {
+        // never NotReady: the old features are still held and evaluated until the new context's arrive
+        queueBroadcastLocked(changeReadinessLocked(readiness == Readiness.Ready ? Readiness.Stale : readiness), null);
+      }
     }
 
     notifications.start();
@@ -534,6 +546,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
     if (!contextChangedMeanwhile) {
       awaitingContextSet = false;
+      setArrivedForContext = changes;
 
       if (fromSource) {
         sourceSetForContext = true;

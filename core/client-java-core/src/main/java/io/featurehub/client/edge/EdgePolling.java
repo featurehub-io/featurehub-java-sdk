@@ -51,6 +51,9 @@ public class EdgePolling {
   private volatile long intervalMs;
   // once stopped (a 4xx, a 236, or closed) no more requests are made
   private volatile boolean stopped;
+  // closed: nothing a request made before brings is used, as the config may have replaced us with another connection
+  // for the same context (featurehub-protocol.yaml transport.replaced_connection). Set under the lock
+  private boolean closed;
 
   /**
    * What to request: made by {@link #request()}, and handed back with its outcome.
@@ -173,6 +176,13 @@ public class EdgePolling {
   public void response(@NotNull Request request, int status, @Nullable String etagHeader, @Nullable String body) {
     log.trace("[featurehub-sdk] polling response {}", status);
 
+    synchronized (lock) {
+      if (closed) {
+        log.trace("[featurehub-sdk] ignoring a polling response that came after the connection was closed");
+        return;
+      }
+    }
+
     if (status == 200 || status == 236) {
       final List<FeatureEnvironmentCollection> environments = parse(body);
 
@@ -209,7 +219,7 @@ public class EdgePolling {
       // its ETag are kept (polling.etag). They are applied holding the lock, so a context can't start changing between
       // the check and the features reaching the repository (which would make it Ready with the old context's).
       synchronized (lock) {
-        if (request.generation != contextGeneration) {
+        if (closed || request.generation != contextGeneration) {
           log.trace("[featurehub-sdk] ignoring a polling response for a context that has since changed");
           return;
         }
@@ -243,6 +253,10 @@ public class EdgePolling {
       // the key is rejected, 429 included: it will not change by asking again. A rejection of a context that has since
       // been replaced (its header, say) says nothing about the new one, which is asked for next
       synchronized (lock) {
+        if (closed) {
+          return;
+        }
+
         if (request.generation != contextGeneration || !repository.applyForContext(request.context, () -> {
           log.error("[featurehub-sdk] FeatureHub rejected the request ({}), polling has stopped", status);
           stopForGood();
@@ -327,7 +341,10 @@ public class EdgePolling {
    * Stop polling for good.
    */
   public void close() {
-    stopped = true;
+    synchronized (lock) {
+      closed = true;
+      stopped = true;
+    }
   }
 
   // for tests

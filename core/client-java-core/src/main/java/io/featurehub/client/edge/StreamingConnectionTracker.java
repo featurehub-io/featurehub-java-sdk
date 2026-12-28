@@ -68,6 +68,9 @@ public class StreamingConnectionTracker<S> {
   private boolean retryPending;
   // added to by callers' threads and drained by connection threads
   private final List<CompletableFuture<Readiness>> waitingClients = new ArrayList<>();
+  // held while an event is applied, and by close(), which so waits for it (transport.replaced_connection). Only ever
+  // taken before lock
+  private final Object applying = new Object();
   // once closed we never connect again. Set under the lock.
   private volatile boolean closed;
 
@@ -350,12 +353,30 @@ public class StreamingConnectionTracker<S> {
           // the client drops the connection
           return !stale[0];
         }
-      } else if (!repository.applyForContext(connection.context,
-          () -> retryer.convertSSEState(state, data, repository, config.getEnvironmentId()))) {
-        // the context changed after we checked the connection was current: this is the old context's
-        // (transport.context_of_features)
-        log.trace("[featurehub-sdk] ignoring {} event for a context that has since changed", state);
-        return true;
+      } else {
+        // still current is checked again as it is applied, in one step: a config that closes this connection to
+        // replace it waits, or the event is not applied (transport.replaced_connection.nothing_from_the_old_one). Not
+        // under lock, so a context change is never held up by an event being applied
+        final boolean[] applied = {false};
+
+        if (!repository.applyForContext(connection.context, () -> {
+          synchronized (applying) {
+            if (isCurrent(connection)) {
+              applied[0] = true;
+              retryer.convertSSEState(state, data, repository, config.getEnvironmentId());
+            }
+          }
+        })) {
+          // the context changed after we checked the connection was current: this is the old context's
+          // (transport.context_of_features)
+          log.trace("[featurehub-sdk] ignoring {} event for a context that has since changed", state);
+          return true;
+        }
+
+        if (!applied[0]) {
+          log.trace("[featurehub-sdk] ignoring an event from a connection closed as it arrived");
+          return true;
+        }
       }
 
       if (state == SSEResultState.BYE) {
@@ -755,11 +776,14 @@ public class StreamingConnectionTracker<S> {
    * @return the current connection, which the client must close
    */
   public @Nullable S close() {
-    synchronized (lock) {
-      closed = true;
-      final S source = current == null ? null : current.source;
-      current = null;
-      return source;
+    // waits for an event being applied, so nothing the closed connection brought is applied once we are closed
+    synchronized (applying) {
+      synchronized (lock) {
+        closed = true;
+        final S source = current == null ? null : current.source;
+        current = null;
+        return source;
+      }
     }
   }
 

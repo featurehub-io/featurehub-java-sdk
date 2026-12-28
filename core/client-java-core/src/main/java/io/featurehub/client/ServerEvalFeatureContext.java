@@ -10,6 +10,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -20,13 +21,17 @@ public class ServerEvalFeatureContext extends BaseClientContext {
    * are still used (featurehub-protocol.yaml providers.context_change.single_context.used_directly.limit).
    */
   public static final long CONTEXT_CHANGE_LIMIT_MS = 10_000L;
-  private String xHeader;
+  // the header and attributes last given to the connection, which a connection that replaces it is given
+  private volatile String xHeader;
+  private volatile Map<String, List<String>> givenAttributes = new HashMap<>();
   // a server evaluated key is for one user (providers.context_change.single_context.one_user_enforced): has a context
   // said who it is, and its user key (null for an anonymous user). Guarded by this
   private boolean userKnown;
   private String user;
   // the attributes last built, which a refused context goes back to
   private Map<String, List<String>> builtAttributes = new HashMap<>();
+  // see contextGiven()
+  private volatile boolean contextGiven;
   private final RepositoryEventHandler newFeatureStateHandler;
   private final RepositoryEventHandler featureUpdatedHandler;
 
@@ -109,10 +114,38 @@ public class ServerEvalFeatureContext extends BaseClientContext {
     return key == null || key.isEmpty() ? null : key;
   }
 
+  /**
+   * The config has closed the connection and made another, in another mode say, for the same user: the next build
+   * sends the context to it (featurehub-protocol.yaml transport.replaced_connection). Nothing the closed one still
+   * brings is used.
+   */
+  void connectionReplaced(@NotNull EdgeService edge) {
+    edgeService = edge;
+
+    // the new connection's first request has the user's current context, a change made while there was no
+    // connection included, never an empty one (transport.replaced_connection.carry_on)
+    if (contextGiven) {
+      final String header = xHeader;
+      edge.contextAttributes(givenAttributes);
+      edge.contextChange(header, FeatureStateUtils.contextSha(header));
+    }
+  }
+
+  /**
+   * @return true once a context has been given to the connection (init() included): until then a read must not make
+   * a passive refresh, which would ask without it (featurehub-protocol.yaml providers.initialisation.first_request)
+   */
+  boolean contextGiven() {
+    return contextGiven;
+  }
+
   private Future<ClientContext> buildContext() {
+    // one connection for the whole build, though the config may replace it meanwhile
+    final EdgeService edgeService = this.edgeService;
     String newHeader = FeatureStateUtils.generateXFeatureHubHeaderFromMap(attributes);
     final String contextSha = FeatureStateUtils.contextSha(newHeader);
     // before anything is told of the change: a client that sends the attributes themselves builds its request from them
+    givenAttributes = new HashMap<>(attributes);
     edgeService.contextAttributes(attributes);
 
     if (newHeader != null || xHeader != null) {
@@ -133,6 +166,8 @@ public class ServerEvalFeatureContext extends BaseClientContext {
       }
     }
 
+    // the connection has the context now (contextChanging above, or the change itself), so a read may refresh
+    contextGiven = true;
     Future<?> change = edgeService.contextChange(newHeader, contextSha);
 
     xHeader = newHeader;

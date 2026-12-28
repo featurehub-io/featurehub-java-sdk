@@ -6,6 +6,7 @@ import io.featurehub.sse.model.FeatureValueType
 import io.featurehub.sse.model.StrategyAttributeCountryName
 import spock.lang.Specification
 
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.function.Supplier
 
@@ -18,6 +19,8 @@ import java.util.function.Supplier
  *   context-changed-by-a-listener)
  * - providers.context_change.single_context.one_user_enforced, no_attributes, who_the_user_is (another-user-refused)
  * - providers.initialisation.first_request (first-request-has-context)
+ * - providers.context_change.single_context.one_user_enforced.afterwards, providers.initialisation.after_shutdown
+ *   (another-user-after-restart, protocol 1.26.0)
  */
 class NewContextRulesSpec extends Specification {
   static final UUID id = UUID.fromString('00000000-0000-4000-8000-00000000000c')
@@ -140,6 +143,20 @@ class NewContextRulesSpec extends Specification {
       repo.readiness == Readiness.Ready
   }
 
+  def "one_connection: the plan's full set arriving just before the repository is told of the change leaves it Ready"() {
+    given: "ling's free plan is held"
+      repo.currentContext('plan=free,userkey=ling')
+      repo.updateFeatures(features('isaan'), 'polling')
+      assert repo.readiness == Readiness.Ready
+    when: "ling's plan changes, and a request made as it changed brings the paid plan's set before contextChanging"
+      repo.currentContext('plan=paid,userkey=ling')
+      repo.updateFeatures(features('juad', 2), 'polling')
+      repo.contextChanging()
+    then: "nothing is still awaited, so it is not Stale, and a change of context does not ask for it again"
+      repo.readiness == Readiness.Ready
+      repo.getFeat('kwong-pastry').string == 'juad'
+  }
+
   def "signing out is a change of user: refused, with no request, and the context is as it was"() {
     given:
       ling.userKey('ling').country(StrategyAttributeCountryName.THAILAND).build().get()
@@ -188,6 +205,24 @@ class NewContextRulesSpec extends Specification {
       transport.latest.current
   }
 
+  def "user keys are compared by code unit: a composed \u00e9 and an e followed by U+0301 are two users"() {
+    given: "the two look the same, and Unicode says they are equivalent"
+      def composed = 'ling-kwong-caf\u00e9'
+      def decomposed = 'ling-kwong-cafe\u0301'
+      assert java.text.Normalizer.normalize(decomposed, java.text.Normalizer.Form.NFC) == composed
+      ling.userKey(composed).build().get()
+      def requests = transport.receivers.size()
+    when:
+      ling.userKey(decomposed).build().get()
+    then: "refused, with no request, and neither key in the message"
+      def e = thrown(ExecutionException)
+      e.cause instanceof AnotherUserException
+      !e.cause.message.contains('ling')
+      !e.cause.message.contains('caf')
+      transport.receivers.size() == requests
+      ling.context()[BaseClientContext.USER_KEY] == [composed]
+  }
+
   EdgeFeatureHubConfig serverConfig() {
     def config = new EdgeFeatureHubConfig('http://edge.omu.co',
       'default/a1b2c3d4-0000-4000-8000-000000000001/ling-orm-server-key')
@@ -208,6 +243,32 @@ class NewContextRulesSpec extends Specification {
       transport.latest.current
   }
 
+  def "start-before-the-user: after init(), the first user key built is the user's, and another after it is refused"() {
+    given:
+      def config = serverConfig()
+      config.init().get()
+      config.newContext().userKey('ling').country(StrategyAttributeCountryName.THAILAND).build().get()
+    when:
+      config.newContext().userKey('ling-kwong-cafe\u0301').build().get()
+    then:
+      def e = thrown(ExecutionException)
+      e.cause instanceof AnotherUserException
+      config.newContext().context()[BaseClientContext.USER_KEY] == ['ling']
+  }
+
+  def "start-before-the-user: after init(), a build with no attributes makes the user anonymous, so a user key is refused"() {
+    given:
+      def config = serverConfig()
+      config.init().get()
+      config.newContext().build().get()
+    when:
+      config.newContext().userKey('ling').build().get()
+    then:
+      def e = thrown(ExecutionException)
+      e.cause instanceof AnotherUserException
+      config.newContext().context().isEmpty()
+  }
+
   def "without init(), building the user's context makes one request, with that context"() {
     given:
       def config = serverConfig()
@@ -217,5 +278,104 @@ class NewContextRulesSpec extends Specification {
       transport.receivers.size() == 1
       transport.latest.contextHeader.contains('userkey=ling')
       transport.latest.contextHeader.contains('country=thailand')
+  }
+
+  def "another-user-after-restart: a connection closed and started again is still for the same user (#who)"() {
+    given: "ling's config holds the features for her free plan"
+      def config = serverConfig()
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      ctx.build().get()
+      transport.latest.updateFeatures(features('isaan'), 'own')
+    when: "the connection is closed, and another user's context is built while it is"
+      config.closeEdge()
+      def requests = transport.receivers.size()
+      change(ctx).build().get()
+    then: "it is refused, with no request, and the features held are unchanged"
+      def e = thrown(ExecutionException)
+      e.cause instanceof AnotherUserException
+      transport.receivers.size() == requests
+      ctx.context()[BaseClientContext.USER_KEY] == ['ling']
+      repo.getFeat('kwong-pastry').string == 'isaan'
+    when: "the connection is started again, and another user's context is built"
+      def again = config.restPassive().newContext()
+      requests = transport.receivers.size()
+      change(again).build().get()
+    then: "it is the same context, still ling's, and refused as before"
+      def e2 = thrown(ExecutionException)
+      e2.cause instanceof AnotherUserException
+      again.is(ctx)
+      transport.receivers.size() == requests
+      again.context()[BaseClientContext.USER_KEY] == ['ling']
+      repo.getFeat('kwong-pastry').string == 'isaan'
+    when: "ling's own plan changes"
+      again.attr('plan', 'paid').build().get()
+    then: "that is accepted, and asked for"
+      transport.receivers.size() == requests + 1
+      transport.latest.contextHeader.contains('plan=paid')
+      transport.latest.contextHeader.contains('userkey=ling')
+    when: "another user gets a new configuration"
+      def otherRepo = new ClientFeatureRepository(TransportLateFeaturesSpec.direct())
+      def otherTransport = new OwnTransport(otherRepo)
+      def other = new EdgeFeatureHubConfig('http://edge.omu.co',
+        'default/a1b2c3d4-0000-4000-8000-000000000001/ling-orm-server-key')
+      other.setRepository(otherRepo)
+      other.setEdgeService({ otherTransport } as Supplier<EdgeService>)
+      change(other.newContext()).build().get()
+    then:
+      noExceptionThrown()
+      otherTransport.receivers.size() == 1
+    cleanup:
+      config.close()
+      other?.close()
+    where:
+      who                   | change
+      'another user key'    | { ClientContext c -> c.userKey('ling-kwong-cafe\u0301') }
+      'no user key'         | { ClientContext c -> c.clear().attr('plan', 'free') }
+  }
+
+  def "another-user-after-restart: a closed config is not started again, and its context still refuses another user"() {
+    given:
+      def config = serverConfig()
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      ctx.build().get()
+      transport.latest.updateFeatures(features('isaan'), 'own')
+      config.close()
+      def requests = transport.receivers.size()
+    when: "another user's context is built on the context held"
+      ctx.userKey('ling-kwong-cafe\u0301').build().get()
+    then:
+      def e = thrown(ExecutionException)
+      e.cause instanceof AnotherUserException
+      transport.receivers.size() == requests
+      ctx.context()[BaseClientContext.USER_KEY] == ['ling']
+    when: "it is started again"
+      start(config)
+    then: "that fails, saying a new configuration is needed"
+      def closed = thrown(ConfigurationClosedException)
+      closed.message.contains("create a new one")
+    where:
+      start << [{ EdgeFeatureHubConfig c -> c.init() }, { EdgeFeatureHubConfig c -> c.init(1, java.util.concurrent.TimeUnit.SECONDS) },
+                { EdgeFeatureHubConfig c -> c.newContext() }]
+  }
+
+  def "another-user-after-restart: a client evaluated key takes any number of users, before and after a restart"() {
+    given:
+      EdgeService edge = Mock()
+      edge.contextChange(*_) >> CompletableFuture.completedFuture(Readiness.Ready)
+      edge.isClientEvaluation() >> true
+      def config = new EdgeFeatureHubConfig('http://edge.omu.co',
+        'default/a1b2c3d4-0000-4000-8000-000000000001/ling-orm*client-key')
+      config.setEdgeService({ edge } as Supplier<EdgeService>)
+    when:
+      config.newContext().userKey('ling').build().get()
+      config.newContext().userKey('orm').build().get()
+      config.closeEdge()
+      config.restPassive()
+      config.newContext().userKey('kornaphat').build().get()
+      config.newContext().build().get()
+    then:
+      noExceptionThrown()
+    cleanup:
+      config.close()
   }
 }

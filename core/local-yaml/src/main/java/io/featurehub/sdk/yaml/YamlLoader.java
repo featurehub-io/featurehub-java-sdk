@@ -6,6 +6,8 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.error.Mark;
+import org.yaml.snakeyaml.error.MarkedYAMLException;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -70,6 +72,12 @@ class YamlLoader {
         log.warn("No flagValues map found in {}", yamlFile.getAbsolutePath());
         return Collections.emptyMap();
       }
+    } catch (MarkedYAMLException e) {
+      // the parser's message can quote the file, so only the kind of error and its line (request_url.in_logs)
+      final Mark mark = e.getProblemMark() != null ? e.getProblemMark() : e.getContextMark();
+      log.error("Failed to load YAML file {}: {}{}", yamlFile.getAbsolutePath(), SafeLog.error(e),
+        mark == null ? "" : " at line " + (mark.getLine() + 1));
+      return Collections.emptyMap();
     } catch (Exception e) {
       log.error("Failed to load YAML file {}: {}", yamlFile.getAbsolutePath(), SafeLog.error(e));
       return Collections.emptyMap();

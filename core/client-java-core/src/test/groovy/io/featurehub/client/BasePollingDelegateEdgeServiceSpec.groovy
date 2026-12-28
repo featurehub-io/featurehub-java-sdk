@@ -242,6 +242,23 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
       requests.most.get() == 1
   }
 
+  def "serialisation: a context change that waited for a poll which asked with the new context makes no second request"() {
+    given: "the poll in flight was made just after the context changed, so it carries ling's paid plan"
+      def requests = recorded()
+      def askedForPaid = false
+      inner.needsContextChange(_, _) >> { !askedForPaid }
+    when:
+      def poll = service.poll()
+      requests.firstStarted.await(5, TimeUnit.SECONDS)
+      def change = service.contextChange('plan=paid,userkey=ling', 'sha-paid')
+      askedForPaid = true
+      requests.release.countDown()
+      poll.get(5, TimeUnit.SECONDS)
+      change.get(5, TimeUnit.SECONDS)
+    then: "one request, and the change still waited for it"
+      requests.made == ['poll']
+  }
+
   def "only the last of several context changes made during a poll is requested, and all of them wait for it"() {
     given:
       def requests = recorded()

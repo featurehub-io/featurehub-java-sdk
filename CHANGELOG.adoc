@@ -91,6 +91,18 @@ Changed behaviour:
   which a server or proxy can fill with the URL.
 - The example todo servers (Jersey, Quarkus and Spring Boot) refuse to start with a server-evaluated API key. They
   serve many users, and a server-evaluated key is for one user only, so they need a client-evaluated key.
+- After `closeEdge()` and a new mode (polling instead of streaming, say), contexts made before carry on with the new
+  connection: reading a flag through one makes it when polling passively, and with a server-evaluated key it is
+  given the user's current context (a change made while there was no connection included). They kept the closed
+  connection, and got no more features. Nothing the closed connection still brings is used, polling or streaming:
+  not its features, a 236 or a 4xx, which had stopped the connection for good.
+- With passive polling and a server-evaluated key, reading a flag before the context is built no longer polls without
+  the context, and a read on another thread as the user's context changes can no longer make it be asked for twice.
+- A YAML features file that cannot be read logs the line of the error, and still never the parser's message.
+- With a server-evaluated key, a config whose connection is closed (`closeEdge()`) and started again is still for
+  the same user, and another user's context is refused, as it is while the connection is closed. A config that has
+  been closed (`close()`) is not started again: `init()` and `newContext()` throw `ConfigurationClosedException`,
+  whose message now says to create a new config. Another user always needs a new config.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

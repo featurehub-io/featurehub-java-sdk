@@ -80,6 +80,30 @@ class ConfigLifecycleSpec extends Specification {
       1 * factory.createSSEEdge(*_) >> ({ edge } as Supplier<EdgeService>)
   }
 
+  def "replaced-connection: with a server evaluated key the one context uses the connection that replaced the closed one"() {
+    given: "ling's config polls, then the application closes the connection and streams instead"
+      def server = new EdgeFeatureHubConfig('http://edge.omu.co', 'default/a1b2c3d4-0000-4000-8000-000000000001/ling')
+      FeatureHubClientFactory serverFactory = Mock()
+      server.setEdgeSupplierFactory(serverFactory)
+      EdgeService polling = Mock()
+      EdgeService streaming = Mock()
+      serverFactory.createRestEdge(*_) >> ({ polling } as Supplier<EdgeService>)
+      serverFactory.createSSEEdge(*_) >> ({ streaming } as Supplier<EdgeService>)
+      polling.contextChange(*_) >> CompletableFuture.completedFuture(Readiness.Ready)
+      def first = server.restActive(30).newContext()
+      first.userKey('ling').attr('plan', 'paid').build().get(1, TimeUnit.SECONDS)
+    when:
+      server.closeEdge()
+      def again = server.streaming().newContext()
+      again.userKey('ling').attr('plan', 'paid').build().get(1, TimeUnit.SECONDS)
+    then: "it is still the one context, and its context goes to the new connection, not the closed one"
+      again.is(first)
+      0 * polling.contextChange(*_)
+      (1.._) * streaming.contextChange('plan=paid,userkey=ling', _) >> CompletableFuture.completedFuture(Readiness.Ready)
+    cleanup:
+      server.close()
+  }
+
   def "choosing a mode doesn't replace an edge service the application gave"() {
     given:
       config.setEdgeService({ edge } as Supplier<EdgeService>)

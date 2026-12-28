@@ -1,10 +1,12 @@
 package io.featurehub.client.jersey
 
 import io.featurehub.client.EdgeFeatureHubConfig
+import io.featurehub.client.FeatureHubEnvironment
 import io.featurehub.client.FeatureStateUtils
 import io.featurehub.client.Readiness
 import spock.lang.Specification
 
+import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -165,5 +167,106 @@ class ContextChangeRequestsSpec extends Specification {
       config.readiness == Readiness.Stale
     where:
       transport << ['polling', 'streaming']
+  }
+
+  def "first-request-has-context: flags read before the first build and while each context is on its way (#mode #interval s)"() {
+    given: "a slow server, and ling's context not built yet"
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      mode == 'passive' ? config.restPassive(interval) : (mode == 'active' ? config.restActive(interval) : config.streaming())
+      delays['paid'] = 600L
+      delays['free'] = 600L
+      def ctx = config.newContext()
+      def reads = { 5.times { ctx.feature('whose').string; ctx.isEnabled('whose'); Thread.sleep(20) } }
+    when: "flags are read, not held, before the first build, while it is on its way, held, and through a plan change"
+      reads()
+      def paid = ctx.userKey('ling').attr('plan', 'paid').build()
+      reads()
+      paid.get(15, TimeUnit.SECONDS)
+      reads()
+      def free = ctx.attr('plan', 'free').build()
+      reads()
+      free.get(15, TimeUnit.SECONDS)
+      reads()
+    then: "each context made one request, or stream, with its own context, and no read made one without it"
+      requests.every { it.header != null && it.sha == FeatureStateUtils.contextSha(it.header) }
+      requests*.plan == ['paid', 'free']
+      ctx.feature('whose').string == 'free'
+    where:
+      mode        | interval
+      'passive'   | 0
+      'passive'   | 180
+      'active'    | 0
+      'active'    | 180
+      'streaming' | 0
+  }
+
+  def "replaced-connection-carries-on: ling's context carries on with a passive connection that replaces the closed one (#run)"() {
+    given: "ling's context has features from a stream"
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      config.streaming()
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      assert ctx.feature('whose').string == 'free'
+    when: "the connection is closed and replaced by one that polls passively"
+      config.closeEdge()
+      if (run == 'changed while closed') { ctx.attr('plan', 'paid').build().get(5, TimeUnit.SECONDS) }
+      config.restPassive(Duration.ofSeconds(1))
+      def before = requests.size()
+      def value = ctx.feature('whose').string
+      waitFor { requests.size() > before }
+      Thread.sleep(300)
+      value = ctx.feature('whose').string
+      def first = requests[before]
+    then: "its first request has ling's current context, and its features are read through the old context"
+      first.header == "plan=${run == 'changed while closed' ? 'paid' : 'free'},userkey=ling"
+      first.sha == FeatureStateUtils.contextSha(first.header)
+      value == (run == 'changed while closed' ? 'paid' : 'free')
+      requests.size() == before + 1
+    when: "the interval passes and a flag is read, or ling's plan changes, through the old context"
+      Thread.sleep(1200)
+      if (run == 'plan changes') {
+        ctx.attr('plan', 'paid').build().get(5, TimeUnit.SECONDS)
+      } else {
+        ctx.feature('whose').string
+        waitFor { requests.size() > before + 1 }
+      }
+      Thread.sleep(300)
+    then: "exactly one more request, with the context it should have"
+      requests.size() == before + 2
+      requests[before + 1].header == "plan=${run == 'read' ? 'free' : 'paid'},userkey=ling"
+      run == 'read' || ctx.feature('whose').string == 'paid'
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      run << ['read', 'plan changes', 'changed while closed']
+  }
+
+  def "replaced-connection-carries-on: a client evaluated context carries on with a passive connection that replaces the closed one"() {
+    given:
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY + '*client-key')
+      config.streaming()
+      def ctx = config.newContext().userKey('ling').build().get(5, TimeUnit.SECONDS)
+      waitFor { ctx.feature('whose').string == 'none' }
+    when:
+      config.closeEdge()
+      config.restPassive(Duration.ofSeconds(1))
+      def before = requests.size()
+      ctx.feature('whose').string
+      waitFor { requests.size() > before }
+      Thread.sleep(1200)
+      ctx.feature('whose').string
+      waitFor { requests.size() > before + 1 }
+      Thread.sleep(300)
+    then: "one request at once and one more once the interval has passed, and the features are read"
+      requests.size() == before + 2
+      ctx.feature('whose').string == 'none'
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+  }
+
+  static void waitFor(Closure<Boolean> condition) {
+    def deadline = System.currentTimeMillis() + 5000
+    while (!condition() && System.currentTimeMillis() < deadline) { Thread.sleep(20) }
   }
 }

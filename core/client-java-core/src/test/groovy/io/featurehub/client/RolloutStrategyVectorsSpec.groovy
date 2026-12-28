@@ -206,6 +206,8 @@ class RolloutStrategyVectorsSpec extends Specification {
       // with an alternative that is any version, the range is *, which has no pre-releases
       '* || >=1.2.3-beta'      | '1.2.3-beta' || false
       '>=0.0.0 || >=1.2.3-beta' | '1.2.3-beta' || false
+      // neither alternative is any version
+      '>=1.2.3-beta || ^3.0.0' | '1.2.3-beta' || true
   }
 
   @Unroll

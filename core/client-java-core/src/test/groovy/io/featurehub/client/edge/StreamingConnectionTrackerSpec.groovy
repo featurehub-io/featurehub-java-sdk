@@ -77,6 +77,31 @@ class StreamingConnectionTrackerSpec extends Specification {
       !tracker.connectionLost(old, 0, reconnector)
   }
 
+  def "replaced-connection: closed between checking it is current and applying its features, the event is not applied (#type)"() {
+    given: "ling's connection, and a repository that lets the config close it just before the event is applied"
+      def repo = Mock(InternalFeatureRepository)
+      def t = new StreamingConnectionTracker<String>(repo, config, retryer, { shortMs } as java.util.function.LongSupplier)
+      config.isServerEvaluation() >> true
+      retryer.fromValue(type) >> state
+      def connection = t.contextChange("plan=paid,userkey=ling", new CompletableFuture<Readiness>()).connection
+      t.attach(connection, "paid")
+      repo.applyForContext(*_) >> { a ->
+        def closing = Thread.start { t.close() }
+        closing.join(300)
+        a[1].run()
+        true
+      }
+    when:
+      t.process(connection, reconnector, type, "1", "[]")
+    then: "the replacement waits, or the event is not applied: here it is not"
+      0 * retryer.convertSSEState(*_)
+    where:
+      type       | state
+      'features' | SSEResultState.FEATURES
+      'feature'  | SSEResultState.FEATURE
+      'failure'  | SSEResultState.FAILURE
+  }
+
   def "used_directly: a lost connection we will retry keeps those waiting for the context's features, without marking us as failed"() {
     given:
       config.isServerEvaluation() >> true

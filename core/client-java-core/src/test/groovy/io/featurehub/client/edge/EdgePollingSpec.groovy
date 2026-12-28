@@ -306,6 +306,49 @@ class EdgePollingSpec extends Specification {
   }
 
   @Unroll
+  def "replaced-connection: once closed, a #status to a request made before brings nothing, for the same context"() {
+    given: "a request is in flight when the connection is closed, as when the config replaces it"
+      def p = polling()
+      p.contextChange("plan=paid,userkey=ling", "sha-paid")
+      def inFlight = p.request()
+      p.close()
+    when:
+      p.response(inFlight, status, null, "[${env("e1", "[${feature("kwong-pastry", 9)}]")}]")
+    then: "neither its features, a 236 nor a rejection are used (transport.replaced_connection)"
+      0 * repo.updateFeatures(*_)
+      0 * repo.notify(*_)
+      0 * repo.markEnvironmentStale()
+    where:
+      status << [200, 236, 403]
+  }
+
+  def "replaced-connection: a close while an answer is being applied waits for it, so the new connection comes after"() {
+    given:
+      def p = polling()
+      p.contextChange("plan=paid,userkey=ling", "sha-paid")
+      def inFlight = p.request()
+      def order = Collections.synchronizedList([])
+      Thread closing = null
+      def repository = Mock(InternalFeatureRepository)
+      repository.getJsonObjectMapper() >> new Jackson2ObjectMapper()
+      repository.applyForContext(*_) >> { a ->
+        closing = Thread.start { p.close(); order << 'closed' }
+        closing.join(300)
+        a[1].run()
+        order << 'applied'
+        true
+      }
+      p = new EdgePolling(repository, config, Duration.ofSeconds(60), 'Java-Test')
+      p.contextChange("plan=paid,userkey=ling", "sha-paid")
+      inFlight = p.request()
+    when:
+      p.response(inFlight, 200, null, "[${env("e1", "[${feature("kwong-pastry", 9)}]")}]")
+      closing.join(2000)
+    then:
+      order == ['applied', 'closed']
+  }
+
+  @Unroll
   def "a #status for a context that has since changed neither stops polling nor fails: the new context is asked for"() {
     given:
       def p = polling()
