@@ -53,6 +53,11 @@ implementations.
 
 We generally recommend using OKHttp if you do not already have Jersey.
 
+With Jersey's default connector, the JDK's `HttpURLConnection` logs each request's full URL at `FINEST`
+(`java.util.logging` logger `sun.net.www.protocol.http.HttpURLConnection`). That URL has your API key in it, and any
+user, password or query in your FeatureHub URL. The SDK can't turn this off without changing your application's own
+logging, so keep that logger at `INFO` or above, or use OKHttp, which doesn't log URLs.
+
 == Initializing your client
 
 It is expected that you will first create a FeatureHub config instance.
@@ -169,6 +174,25 @@ ClientContext context = fhConfig.newContext()
 A server evaluated key is for one user: one `FeatureHubConfig` and one context, never more. A server that handles
 requests for many users must use a client evaluated key, with a context for each. If another user signs in, close
 the config and create a new one rather than changing the context to the new user.
+
+=== Changing the connection mode
+
+To change the mode once connected (from streaming to polling, say), call `fhConfig.closeEdge()`, then choose the new
+mode, `fhConfig.restPassive()`, say. Contexts you already have carry on with the new connection. Nothing the closed
+connection still brings is used.
+
+After `closeEdge()` there is no connection until something makes one:
+
+- `fhConfig.init()` or `fhConfig.newContext()`;
+- reading a flag, when polling passively.
+
+Building a context you already have doesn't reconnect: the change goes with the new connection's first request.
+Until there is a new connection you have the features held when the old one closed. With a server evaluated key the new connection's first request has
+the user's current context, including any change made while there was no connection. It is still for the same user:
+another user's context is refused, as it is while the connection is closed.
+
+`fhConfig.close()` is final: `init()` and `newContext()` then throw `ConfigurationClosedException`. Create a new
+config instead.
 
 == Examples
 

@@ -103,6 +103,12 @@ Changed behaviour:
   the same user, and another user's context is refused, as it is while the connection is closed. A config that has
   been closed (`close()`) is not started again: `init()` and `newContext()` throw `ConfigurationClosedException`,
   whose message now says to create a new config. Another user always needs a new config.
+- The README says what makes a new connection after `closeEdge()`: `init()`, `newContext()`, or a flag read when
+  polling passively.
+- A YAML features file with a key given twice is refused, with the line logged. It was read, the last value winning, and
+  SnakeYAML logged the key itself through `java.util.logging`, which goes to standard error by default.
+- The README warns that, with Jersey's default connector, the JDK's `HttpURLConnection` logs each request's full URL,
+  API key included, at `FINEST`.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

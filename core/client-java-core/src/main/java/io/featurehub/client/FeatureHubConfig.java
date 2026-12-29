@@ -231,6 +231,13 @@ public interface FeatureHubConfig {
    * server cleanly
    */
   void close();
+
+  /**
+   * Closes the connection but not the config, to change the connection mode, say. Contexts carry on with the next
+   * connection, which {@link #init()}, {@link #newContext()} or (when polling passively) a flag read makes. With a
+   * server evaluated key it is still for the same user (featurehub-protocol.yaml transport.replaced_connection
+   * .what_reconnects, providers.context_change.single_context.one_user_enforced.afterwards).
+   */
   void closeEdge();
 
   FeatureHubConfig streaming();

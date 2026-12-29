@@ -5,6 +5,7 @@ import io.featurehub.client.utils.SafeLog;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.error.Mark;
 import org.yaml.snakeyaml.error.MarkedYAMLException;
@@ -58,7 +59,11 @@ class YamlLoader {
     }
 
     try (FileInputStream fis = new FileInputStream(yamlFile)) {
-      final Object data = new Yaml().load(fis);
+      // a key given twice is refused: SnakeYAML would otherwise warn of it itself, through java.util.logging (standard
+      // error by default), quoting the key (featurehub-protocol.yaml featurehub_edge.request_url.in_logs)
+      final LoaderOptions options = new LoaderOptions();
+      options.setAllowDuplicateKeys(false);
+      final Object data = new Yaml(options).load(fis);
 
       if (data instanceof Map && ((Map<?, ?>) data).get("flagValues") instanceof Map) {
         final Map<String, Object> values = new LinkedHashMap<>();

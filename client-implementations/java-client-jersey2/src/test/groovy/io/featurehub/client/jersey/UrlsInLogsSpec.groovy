@@ -151,6 +151,17 @@ class UrlsInLogsSpec extends Specification {
     return recorder.leaks(SECRETS) + texts.findAll { text -> SECRETS.any { text.contains(it) } }
   }
 
+  def "the check sees what a library writes itself: java.util.logging, standard output and standard error"() {
+    when:
+      java.util.logging.Logger.getLogger('org.glassfish.jersey.client.ClientRuntime').fine("calling ${leak()}")
+      System.out.println("printed ${leak()}")
+      System.err.println("printed ${leak()}")
+    then:
+      def leaks = recorder.leaks(SECRETS)
+      leaks.size() == 3
+      leaks.findAll { it.startsWith('printed') }.size() == 2
+  }
+
   @Unroll
   def "#connect, #how: neither the logs nor any error has the password, the query, the context or the key"() {
     given:

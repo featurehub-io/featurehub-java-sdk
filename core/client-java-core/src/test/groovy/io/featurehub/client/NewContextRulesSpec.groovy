@@ -143,7 +143,7 @@ class NewContextRulesSpec extends Specification {
       repo.readiness == Readiness.Ready
   }
 
-  def "one_connection: the plan's full set arriving just before the repository is told of the change leaves it Ready"() {
+  def "early-context-features (requests.early_answer): the plan's full set arriving just before the repository is told of the change leaves it Ready"() {
     given: "ling's free plan is held"
       repo.currentContext('plan=free,userkey=ling')
       repo.updateFeatures(features('isaan'), 'polling')

@@ -118,6 +118,19 @@ class UrlsInLogsSpec extends Specification {
     return recorder.leaks(SECRETS) + texts.findAll { text -> SECRETS.any { text.contains(it) } }
   }
 
+  def "the check sees what a library writes itself: java.util.logging, standard output and standard error"() {
+    when:
+      java.util.logging.Logger.getLogger('okhttp3.OkHttpClient').fine("a connection to ${leak()} was leaked")
+      System.out.println("printed ${leak()}")
+      System.err.println("printed ${leak()}")
+      java.util.logging.Logger.getLogger('okhttp3.mockwebserver.MockWebServer').info("received ${leak()}")
+    then: "each is found, but not the test's own server"
+      def leaks = recorder.leaks(SECRETS)
+      leaks.size() == 3
+      leaks.findAll { it.startsWith('printed') }.size() == 2
+      leaks.every { !it.startsWith('received') }
+  }
+
   @Unroll
   def "#connect, #how: neither the logs nor any error has the password, the query, the context or the key"() {
     given:
