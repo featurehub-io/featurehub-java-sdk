@@ -58,6 +58,16 @@ With Jersey's default connector, the JDK's `HttpURLConnection` logs each request
 user, password or query in your FeatureHub URL. The SDK can't turn this off without changing your application's own
 logging, so keep that logger at `INFO` or above, or use OKHttp, which doesn't log URLs.
 
+A client you create and give to the SDK logs the way you set it up, and the SDK leaves that alone. This covers your
+own `OkHttpClient` (for `SnapshotClient`, or from an overridden `buildOkHttpClient()`), and the `JedisPool` or
+`UnifiedJedis` for the Redis store. If it has a logging interceptor or debug logging turned on, it can write out:
+
+- the request URL, with your API key and any user, password or query in your FeatureHub URL;
+- the `x-featurehub` header, which has the user's context;
+- the Redis password, keys and values.
+
+Keep that logging off for these clients, or make sure it leaves these out.
+
 == Initializing your client
 
 It is expected that you will first create a FeatureHub config instance.

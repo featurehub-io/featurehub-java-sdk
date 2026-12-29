@@ -32,6 +32,9 @@ public class ServerEvalFeatureContext extends BaseClientContext {
   private Map<String, List<String>> builtAttributes = new HashMap<>();
   // see contextGiven()
   private volatile boolean contextGiven;
+  // what the last context sent waits on, which init() on a running connection gives back (one_user_enforced
+  // .already_running)
+  private volatile CompletableFuture<ClientContext> lastBuild;
   private final RepositoryEventHandler newFeatureStateHandler;
   private final RepositoryEventHandler featureUpdatedHandler;
 
@@ -70,6 +73,15 @@ public class ServerEvalFeatureContext extends BaseClientContext {
    */
   Future<ClientContext> buildBeforeUser() {
     synchronized (this) {
+      // already running with this context, the user's or nobody's yet: no request, and the user stays the same
+      // (featurehub-protocol.yaml providers.context_change.single_context.one_user_enforced.already_running,
+      // known_before_initialisation)
+      final CompletableFuture<ClientContext> running = lastBuild;
+      if (contextGiven && running != null && !running.isCompletedExceptionally() &&
+          (userKnown ? attributes.equals(builtAttributes) : attributes.isEmpty())) {
+        return running;
+      }
+
       if (!userKnown && attributes.isEmpty()) {
         return buildContext();
       }
@@ -198,7 +210,7 @@ public class ServerEvalFeatureContext extends BaseClientContext {
       future.complete(this);
     });
 
-
+    lastBuild = future;
     return future;
   }
 }

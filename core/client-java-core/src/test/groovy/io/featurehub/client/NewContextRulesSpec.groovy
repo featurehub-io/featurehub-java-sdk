@@ -378,4 +378,29 @@ class NewContextRulesSpec extends Specification {
     cleanup:
       config.close()
   }
+
+  def "already-running / user-known-before-initialisation: init() once ling's context is built keeps it, with no request"() {
+    given: "ling's context is built with her free plan, and its features held"
+      def config = serverConfig()
+      config.newContext().userKey('ling').attr('plan', 'free').build().get()
+      transport.latest.updateFeatures(features('isaan'), 'own')
+      def requests = transport.receivers.size()
+    when:
+      config.init().get()
+    then: "no request, never an empty context, and the user and features are the same"
+      noExceptionThrown()
+      transport.receivers.size() == requests
+      transport.receivers.every { it.contextHeader == 'plan=free,userkey=ling' }
+      config.newContext().context()[BaseClientContext.USER_KEY] == ['ling']
+      repo.getFeat('kwong-pastry').string == 'isaan'
+      repo.readiness == Readiness.Ready
+    when: "another user's context is still refused"
+      config.newContext().userKey('ling-kwong-cafe\u0301').build().get()
+    then:
+      def e = thrown(ExecutionException)
+      e.cause instanceof AnotherUserException
+      transport.receivers.size() == requests
+    cleanup:
+      config.close()
+  }
 }

@@ -109,6 +109,9 @@ Changed behaviour:
   SnakeYAML logged the key itself through `java.util.logging`, which goes to standard error by default.
 - The README warns that, with Jersey's default connector, the JDK's `HttpURLConnection` logs each request's full URL,
   API key included, at `FINEST`.
+- With a server-evaluated key, `init()` once the user's context is built makes no second request for it: it gives back
+  the build already made, and the user stays the same. The README says what a client you give the SDK (your own
+  `OkHttpClient`, or the Redis store's `JedisPool`) can log if you turn its logging on.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

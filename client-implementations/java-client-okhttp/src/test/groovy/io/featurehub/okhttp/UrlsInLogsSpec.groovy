@@ -108,11 +108,12 @@ class UrlsInLogsSpec extends Specification {
   }
 
   List<String> leaked(List<Throwable> errors) {
+    // each error written out in full, with its stack trace, causes and suppressed errors (conformance stack-traces).
+    // Java records no arguments or local variables with an error, so that is all there is
     def texts = errors.collect { e ->
-      def all = []
-      def t = e
-      while (t != null && all.size() < 10) { all << t.toString(); t = t.cause }
-      all.join('\n')
+      def written = new StringWriter()
+      e.printStackTrace(new PrintWriter(written))
+      written.toString()
     }
 
     return recorder.leaks(SECRETS) + texts.findAll { text -> SECRETS.any { text.contains(it) } }
