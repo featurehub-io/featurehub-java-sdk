@@ -198,6 +198,12 @@ class UrlsInLogsSpec extends Specification {
       SafeLog.url('https://isaan.example/api/features?userkey=ling#x') == 'https://isaan.example/api/features'
       SafeLog.url('not a url ' + LEAK).contains('cannot be read')
       SafeLog.url(null) == '(no URL)'
+      // a password with no host name is read as the port (protocol 1.28.2)
+      SafeLog.url('http://kwong:chago-secret/isaan/features/' + PASSWORD) == 'http://kwong/isaan/features'
+      SafeLog.url('http://kwong:/isaan') == 'http://kwong:/isaan'
+      SafeLog.url('http://[::1]:8085/isaan') == 'http://[::1]:8085/isaan'
+      SafeLog.url('http://[::1]/isaan') == 'http://[::1]/isaan'
+      SafeLog.url('kwong:chago-secret@kwong.example.com').contains('cannot be read')
       SafeLog.error(new IOException(LEAK)) == 'java.io.IOException'
       SafeLog.error(new RuntimeException(LEAK, new IOException(LEAK))) == 'java.lang.RuntimeException (caused by java.io.IOException)'
       SafeLog.key('kwong_pastry-2.a') == 'kwong_pastry-2.a'

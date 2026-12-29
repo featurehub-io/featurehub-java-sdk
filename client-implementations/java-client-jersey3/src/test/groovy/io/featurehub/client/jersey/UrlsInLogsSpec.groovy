@@ -23,6 +23,15 @@ class UrlsInLogsSpec extends Specification {
   static final String CONTEXT_VALUE = 'lingling-secret'
   static final List<String> SECRETS = [PASSWORD, TOKEN, KEY_SECRET, CONTEXT_VALUE]
 
+  // hosts the HTTP client refuses (conformance urls-in-logs and stack-traces, protocol 1.28.2): a space in the host,
+  // no http:// or https://, with and without a user and password, and a password with no host name, read as the port
+  static final Map<String, String> REFUSED = [
+    'a space in the host'                 : "http://kwong:${PASSWORD}@isaan host:1".toString(),
+    'no http:// or https://'              : 'kwong.example.com',
+    'a password and no http:// or https://': "kwong:${PASSWORD}@kwong.example.com".toString(),
+    'a password and no host name'         : "http://kwong:${PASSWORD}/isaan".toString(),
+  ]
+
   ServerSocket server
   LogRecorder recorder
   EdgeFeatureHubConfig config
@@ -152,6 +161,17 @@ class UrlsInLogsSpec extends Specification {
     return recorder.leaks(SECRETS) + texts.findAll { text -> SECRETS.any { text.contains(it) } }
   }
 
+  def "stack-traces: the check sees the key in an error's cause, or in one suppressed by it"() {
+    given:
+      def caused = new RuntimeException('failed', new IllegalStateException("bad URL ${leak()}"))
+      def suppressed = new RuntimeException('failed')
+      suppressed.addSuppressed(new IllegalStateException("bad URL ${leak()}"))
+    expect:
+      !leaked([caused]).isEmpty()
+      !leaked([suppressed]).isEmpty()
+      leaked([new RuntimeException('failed')]).isEmpty()
+  }
+
   def "the check sees what a library writes itself: java.util.logging, standard output and standard error"() {
     when:
       java.util.logging.Logger.getLogger('org.glassfish.jersey.client.ClientRuntime').fine("calling ${leak()}")
@@ -197,17 +217,17 @@ class UrlsInLogsSpec extends Specification {
   }
 
   @Unroll
-  def "#connect, given a URL Jersey refuses: neither the logs nor any error has the password, the query or the key"() {
+  def "#connect, given a URL Jersey refuses (#which): neither the logs nor any error has the password, the query or the key"() {
     given:
       mode = connect
       def errors = []
     when:
       try {
         if (connect == 'snapshot') {
-          config = EdgeFeatureHubConfig.forFeaturesUrl("http://kwong:${PASSWORD}@isaan host:1/api/features?token=${TOKEN}")
+          config = EdgeFeatureHubConfig.forFeaturesUrl("${REFUSED[which]}/api/features?token=${TOKEN}")
           config.restActive(60)
         } else {
-          config = new EdgeFeatureHubConfig("http://kwong:${PASSWORD}@isaan host:1?token=${TOKEN}", API_KEY)
+          config = new EdgeFeatureHubConfig("${REFUSED[which]}?token=${TOKEN}", API_KEY)
           if (connect == 'streaming') config.streaming()
           else config.restActive(60)
         }
@@ -220,14 +240,14 @@ class UrlsInLogsSpec extends Specification {
     then:
       leaked(errors) == []
     where:
-      connect << ['streaming', 'active polling', 'snapshot']
+      [connect, which] << [['streaming', 'active polling', 'snapshot'], REFUSED.keySet() as List].combinations()
   }
 
   @Unroll
   def "an update, #how: neither the logs nor any error has the password, the query or the key"() {
     given:
       answer = how
-      config = new EdgeFeatureHubConfig(how == 'refused' ? "http://kwong:${PASSWORD}@isaan host:1?token=${TOKEN}" : host(how), API_KEY)
+      config = new EdgeFeatureHubConfig(REFUSED[how] ? "${REFUSED[how]}?token=${TOKEN}" : host(how), API_KEY)
       def client = new TestSDKClient(config, Duration.ofMillis(500))
       def errors = []
     when:
@@ -241,6 +261,6 @@ class UrlsInLogsSpec extends Specification {
     then:
       leaked(errors) == []
     where:
-      how << ['features', 'rejected', 'failing to connect', 'refused', 'a 503 whose status text and Content-Type are the URL']
+      how << ['features', 'rejected', 'failing to connect', 'a 503 whose status text and Content-Type are the URL'] + (REFUSED.keySet() as List)
   }
 }

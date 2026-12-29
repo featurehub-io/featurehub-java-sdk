@@ -403,4 +403,29 @@ class NewContextRulesSpec extends Specification {
     cleanup:
       config.close()
   }
+
+  def "already-running: init() once updates have stopped for good keeps ling's context, with no request"() {
+    given: "ling's context is built and has features, then FeatureHub stops the connection for good"
+      def config = serverConfig()
+      config.newContext().userKey('ling').attr('plan', 'free').build().get()
+      transport.latest.updateFeatures(features('isaan'), 'own')
+      transport.latest.notify(io.featurehub.sse.model.SSEResultState.FAILURE, 'own')
+      assert repo.connectionFailed
+      def requests = transport.receivers.size()
+    when:
+      config.init().get()
+    then:
+      noExceptionThrown()
+      transport.receivers.size() == requests
+      config.newContext().context()[BaseClientContext.USER_KEY] == ['ling']
+      repo.getFeat('kwong-pastry').string == 'isaan'
+    when: "another user's context is still refused"
+      config.newContext().userKey('ling-kwong-cafe\u0301').build().get()
+    then:
+      def e = thrown(ExecutionException)
+      e.cause instanceof AnotherUserException
+      transport.receivers.size() == requests
+    cleanup:
+      config.close()
+  }
 }

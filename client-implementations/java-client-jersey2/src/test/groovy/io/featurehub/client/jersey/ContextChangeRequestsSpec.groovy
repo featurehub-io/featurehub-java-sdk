@@ -241,6 +241,30 @@ class ContextChangeRequestsSpec extends Specification {
       run << ['read', 'plan changes', 'changed while closed']
   }
 
+  def "replaced-connection-carries-on: ling's plan changed while closed, and the new connection's first request fails: Stale, not Ready"() {
+    given: "ling's context has the free plan's features from a stream"
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      config.streaming()
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      assert ctx.feature('whose').string == 'free'
+    when: "the connection is closed, ling's plan changes to paid, and the passive connection's request for paid fails"
+      statuses.paid = 503
+      config.closeEdge()
+      ctx.attr('plan', 'paid').build().get(5, TimeUnit.SECONDS)
+      config.restPassive(Duration.ofSeconds(1))
+      def before = requests.size()
+      ctx.feature('whose').string
+      waitFor { requests.size() > before }
+      Thread.sleep(500)
+    then: "the request was for paid, and as the features held are free's it is not Ready"
+      requests[before].plan == 'paid'
+      config.readiness != Readiness.Ready
+      config.readiness == Readiness.Stale
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+  }
+
   def "replaced-connection-carries-on: a client evaluated context carries on with a passive connection that replaces the closed one"() {
     given:
       FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
@@ -263,6 +287,104 @@ class ContextChangeRequestsSpec extends Specification {
       ctx.feature('whose').string == 'none'
     cleanup:
       FeatureHubEnvironment.setSource(null)
+  }
+
+  def "already-running: init() again, once the passive interval has passed, makes no request, and only ling's plan change does (#features)"() {
+    given: "ling's context has the free plan's features, polling passively every second"
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      config.restPassive(Duration.ofSeconds(1))
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      if (features == 'features came after init() timed out') {
+        delays.free = 1500L
+        ctx.build()
+        config.init(200, TimeUnit.MILLISECONDS)
+        assert config.readiness != Readiness.Ready
+        waitFor { config.readiness == Readiness.Ready }
+      } else {
+        ctx.build().get(5, TimeUnit.SECONDS)
+      }
+      assert ctx.feature('whose').string == 'free'
+      Thread.sleep(1200)
+      def before = requests.size()
+    when: "it is initialised again, and another user's context is built"
+      config.init().get(5, TimeUnit.SECONDS)
+      def refused = false
+      try {
+        config.newContext().userKey('ling-kwong-cafe\u0301').build().get(5, TimeUnit.SECONDS)
+      } catch (java.util.concurrent.ExecutionException e) {
+        refused = e.cause instanceof io.featurehub.client.AnotherUserException
+      }
+      Thread.sleep(300)
+    then: "no request, and it is still ling's"
+      requests.size() == before
+      refused
+      config.newContext().is(ctx)
+      ctx.context()['userkey'] == ['ling']
+    when: "ling's plan changes to paid and a flag is read"
+      ctx.attr('plan', 'paid').build().get(5, TimeUnit.SECONDS)
+      def value = ctx.feature('whose').string
+      Thread.sleep(300)
+    then: "exactly one request, with paid"
+      requests.size() == before + 1
+      requests[before].header == 'plan=paid,userkey=ling'
+      value == 'paid'
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      features << ['features came with the build', 'features came after init() timed out']
+  }
+
+  def "already-running (what_reconnects): init() after closeEdge() makes the new connection, with one request for ling's current context (#transport)"() {
+    given:
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      transport == 'polling' ? config.restPassive(Duration.ofSeconds(1)) : config.streaming()
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      assert ctx.feature('whose').string == 'free'
+    when: "only the connection is closed, ling's plan changes while it is, and it is initialised again twice"
+      config.closeEdge()
+      ctx.attr('plan', 'paid').build().get(5, TimeUnit.SECONDS)
+      def before = requests.size()
+      config.init().get(5, TimeUnit.SECONDS)
+      waitFor { ctx.feature('whose').string == 'paid' }
+      config.init().get(5, TimeUnit.SECONDS)
+      Thread.sleep(300)
+    then: "one request, with ling's current context, and nothing more"
+      requests.size() == before + 1
+      requests[before].header == 'plan=paid,userkey=ling'
+      ctx.feature('whose').string == 'paid'
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      transport << ['polling', 'streaming']
+  }
+
+  def "already-running: a client evaluated key initialised again makes no request, whatever contexts are built (#transport)"() {
+    given:
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY + '*client-key')
+      transport == 'polling' ? config.restPassive(Duration.ofSeconds(1)) : config.streaming()
+      config.init().get(5, TimeUnit.SECONDS)
+      waitFor { config.readiness == Readiness.Ready }
+      Thread.sleep(1200)
+      def before = requests.size()
+      def connections = sockets.size()
+    when:
+      config.init().get(5, TimeUnit.SECONDS)
+      config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      config.newContext().userKey('orm').attr('plan', 'paid').build().get(5, TimeUnit.SECONDS)
+      config.newContext().build().get(5, TimeUnit.SECONDS)
+      config.init().get(5, TimeUnit.SECONDS)
+      Thread.sleep(300)
+    then: "the same connection, and no request"
+      requests.size() == before
+      sockets.size() == connections
+      config.readiness == Readiness.Ready
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      transport << ['polling', 'streaming']
   }
 
   static void waitFor(Closure<Boolean> condition) {

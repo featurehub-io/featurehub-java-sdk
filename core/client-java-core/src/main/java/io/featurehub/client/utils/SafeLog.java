@@ -19,6 +19,7 @@ public final class SafeLog {
   private static final Pattern SCHEME = Pattern.compile("[A-Za-z][A-Za-z0-9+.-]*");
   private static final Pattern KEY = Pattern.compile("[A-Za-z0-9_.-]+");
   private static final Pattern VERSION = Pattern.compile("-?[0-9]+");
+  private static final Pattern PORT = Pattern.compile("[0-9]*");
   private static final String FEATURES = "/features";
 
   private SafeLog() {
@@ -26,7 +27,8 @@ public final class SafeLog {
 
   /**
    * @return the URL's scheme, host and port, and its path up to /features (after which streaming and the updater have
-   * the API key): never its user and password, query or fragment
+   * the API key): never its user and password, query or fragment. A port that is not a number is left out, as with no
+   * host name a password is read as the port (http://user:password/path)
    */
   public static @NotNull String url(@Nullable String url) {
     if (url == null) {
@@ -59,6 +61,11 @@ public final class SafeLog {
     final int at = authority.lastIndexOf('@');
     if (at >= 0) {
       authority = authority.substring(at + 1);
+    }
+
+    final int colon = authority.lastIndexOf(':');
+    if (colon > authority.lastIndexOf(']') && !PORT.matcher(authority.substring(colon + 1)).matches()) {
+      authority = authority.substring(0, colon);
     }
 
     final int features = path.indexOf(FEATURES + "/");
