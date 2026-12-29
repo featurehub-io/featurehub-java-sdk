@@ -114,6 +114,13 @@ Changed behaviour:
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the
   same version too, as FeatureHub sends it: the old key holds nothing, and listeners of both keys are told. A later
   delete finds it by its id. After a full set renamed a feature, its delete was ignored and it kept being served.
+- Code holding a renamed feature's old key, and its listeners, stay with that key: they have the feature that is given
+  it next, whether in the same set or later. A store's copy of a feature that is rejected, as it is older than a rename
+  say, leaves the feature under the key it is held with, where a full set removed it.
+- When polling, a request for the user's context that is still waiting for a thread as the context changes is not
+  sent, only the one for the new context: it made the earlier context current again.
+- With passive polling, a flag read just as the first poll finished could make a second one at once, with an interval
+  of 0 too.
 - A feature whose strategies alone change, at the same version, replaces the one held (in the snapshot store's copy
   too), and listeners are told when the strategies or, with strategies, the id change, as a context's value can.
 - A late delete of a feature's old id no longer finds the feature made again with that key, however the old one went.

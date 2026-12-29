@@ -41,19 +41,22 @@ public class PassivePollingDelegateEdgeService extends BasePollingDelegateEdgeSe
 
   @Override
   public Future<Readiness> poll() {
+    // most reads end here, without taking the lock. A poll in flight can finish just after this, so super.poll() asks
+    // pollDue() again as it claims the request
+    return pollDue() ? super.poll() : CompletableFuture.completedFuture(repo.getReadiness());
+  }
+
+  @Override
+  protected boolean pollDue() {
     final Long last = whenLastPolled;
 
     if (last == null) {
-      return super.poll();
+      return true;
     }
 
     final long interval = edgeService.currentIntervalMs();
 
     // an interval of 0 is "poll once": a poll that has just finished must not count as stale
-    if (interval > 0 && (System.nanoTime() - last) / 1_000_000L >= interval) {
-      return super.poll();
-    }
-
-    return CompletableFuture.completedFuture(repo.getReadiness());
+    return interval > 0 && (System.nanoTime() - last) / 1_000_000L >= interval;
   }
 }

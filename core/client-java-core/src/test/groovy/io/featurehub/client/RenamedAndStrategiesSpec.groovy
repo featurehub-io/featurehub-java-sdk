@@ -226,4 +226,37 @@ class RenamedAndStrategiesSpec extends Specification {
       'replaced in a set'    | { ClientFeatureRepository r -> r.updateFeatures([feature(id2, 'ling-orm', 1, 'kwong pastry'), feature(id5, 'fiona', 1, 'uni')], 'featurehub-edge') }
       'renamed'              | { ClientFeatureRepository r -> r.updateFeature(feature(id1, 'isaan', 1, 'omu&co'), 'featurehub-edge') }
   }
+
+  def "renamed_feature.code_holding_the_keys: a handle and a listener taken before #what have the feature its key is given"() {
+    given: "code holds isaan, and listens to it"
+      repo.updateFeatures([feature(id1, 'isaan', 1, 'omu&co'), feature(id2, 'kohn-kaen', 1, 'chago')], 'featurehub-edge')
+      def isaan = repo.getFeat('isaan')
+      def kohnKaen = repo.getFeat('kohn-kaen')
+      def isaanRead = [], kohnKaenRead = []
+      isaan.addListener({ isaanRead << it.string } as FeatureListener)
+      kohnKaen.addListener({ kohnKaenRead << it.string } as FeatureListener)
+    when:
+      sets.each { repo.updateFeatures(it, 'featurehub-edge') }
+    then:
+      isaan.string == expectedIsaan
+      isaanRead.last() == expectedIsaan
+      kohnKaen.string == expectedKohnKaen
+      repo.getFeat('isaan').string == expectedIsaan
+    when: "the feature that has the key isaan now is updated"
+      isaanRead.clear()
+      kohnKaenRead.clear()
+      repo.updateFeature(feature(isaanId, 'isaan', 7, 'kwong pastry'), 'featurehub-edge')
+    then:
+      isaan.string == 'kwong pastry'
+      isaanRead == ['kwong pastry']
+      kohnKaenRead == []
+    where:
+      what                                  | isaanId | expectedIsaan | expectedKohnKaen | sets
+      'its key is given to another, after'  | id5     | 'uni'         | 'chago'          | [[feature(id1, 'isaan-old', 1, 'omu&co'), feature(id2, 'kohn-kaen', 1, 'chago'), feature(id5, 'isaan', 1, 'uni')]]
+      'its key is given to another, before' | id5     | 'uni'         | 'chago'          | [[feature(id5, 'isaan', 1, 'uni'), feature(id2, 'kohn-kaen', 1, 'chago'), feature(id1, 'isaan-old', 1, 'omu&co')]]
+      'its key is given out by a later set' | id5     | 'uni'         | null             | [[feature(id1, 'isaan-old', 1, 'omu&co')], [feature(id1, 'isaan-old', 1, 'omu&co'), feature(id5, 'isaan', 1, 'uni')]]
+      'it is renamed and renamed back'      | id1     | 'omu&co'      | 'chago'          | [[feature(id1, 'isaan-old', 1, 'omu&co'), feature(id2, 'kohn-kaen', 1, 'chago')], [feature(id1, 'isaan', 1, 'omu&co'), feature(id2, 'kohn-kaen', 1, 'chago')]]
+      'two keys are swapped'                | id2     | 'chago'       | 'omu&co'         | [[feature(id1, 'kohn-kaen', 1, 'omu&co'), feature(id2, 'isaan', 1, 'chago')]]
+  }
+
 }

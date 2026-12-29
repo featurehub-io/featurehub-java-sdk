@@ -112,4 +112,38 @@ class PassivePollingDelegateEdgeServiceSpec extends Specification {
       result == Readiness.Ready
       0 * inner.poll()
   }
+
+  def "one_connection: a read that finds no poll finished, just before the first one does, makes no second poll (interval #interval)"() {
+    given:
+      def executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+      def repository = Mock(InternalFeatureRepository)
+      repository.getExecutor() >> executor
+      repository.getReadiness() >> Readiness.Ready
+      def polls = new java.util.concurrent.atomic.AtomicInteger()
+      def release = new java.util.concurrent.CountDownLatch(1)
+      def betweenTheSteps = null
+      def edge = [
+        // asked after the read has seen that no poll has finished, and before it claims the request
+        isStopped: { -> def hook = betweenTheSteps; betweenTheSteps = null; hook?.call(); false },
+        currentIntervalMs: { -> interval },
+        poll: { ->
+          polls.incrementAndGet()
+          release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+          java.util.concurrent.CompletableFuture.completedFuture(Readiness.Ready)
+        },
+      ] as EdgeService
+      def passive = new PassivePollingDelegateEdgeService(edge, repository)
+      def first = passive.poll()
+    when: "the first poll finishes between the read's two steps"
+      betweenTheSteps = { release.countDown(); first.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+      def read = passive.poll().get(5, java.util.concurrent.TimeUnit.SECONDS)
+    then:
+      read == Readiness.Ready
+      polls.get() == 1
+    cleanup:
+      executor.shutdownNow()
+    where:
+      interval << [0L, 60_000L]
+  }
+
 }

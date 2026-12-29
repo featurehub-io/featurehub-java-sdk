@@ -525,7 +525,18 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
         }
 
         keys.add(fs.getKey());
-        changed = updateFeatureInternal(fs, force || replaceAll, fromSource, source) || changed;
+
+        if (updateFeatureInternal(fs, force || replaceAll, fromSource, source)) {
+          changed = true;
+        } else {
+          // rejected (a store's copy from before a rename, say), so nothing changes: the feature stays under the key it
+          // is held with, which isn't the set's (repository.renamed_feature)
+          final FeatureStateBase<?> holder = fs.getId() == null ? null : featuresById.get(fs.getId());
+
+          if (holder != null) {
+            keys.add(holder.feature.key);
+          }
+        }
       }
     }
 
@@ -609,10 +620,6 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   }
 
   /**
-   * featurehub-protocol.yaml encoding.feature_state.required_fields: a feature without a key, a version or a type is
-   * invalid and skipped.
-   */
-  /**
    * feature-store.yaml repository_rules store-set-with-nothing-valid: what a store read that has entries, but not one
    * valid feature ([{}] or [null], say), is unreadable, not an empty set. It is not applied, and the features held stay.
    */
@@ -632,6 +639,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     return true;
   }
 
+  /**
+   * featurehub-protocol.yaml encoding.feature_state.required_fields: a feature without a key, a version or a type is
+   * invalid and skipped.
+   */
   private boolean validFeature(@Nullable io.featurehub.sse.model.FeatureState fs, @NotNull String source) {
     if (fs == null || fs.getKey() == null || fs.getVersion() == null || fs.getType() == null) {
       // only its key and version, and those only if valid: a damaged answer can have a URL in any field
@@ -840,7 +851,11 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
   private void removeFeature(@NotNull FeatureStateBase<?> holder, @Nullable io.featurehub.sse.model.FeatureState held) {
     features.remove(holder.feature.key, holder);
+    emptyHolder(holder, held);
+  }
 
+  /** Its key holds nothing now, and its listeners are told. */
+  private void emptyHolder(@NotNull FeatureStateBase<?> holder, @Nullable io.featurehub.sse.model.FeatureState held) {
     // only if the id is still this key's: a renamed feature's id belongs to its new key
     if (held != null && held.getId() != null) {
       featuresById.remove(held.getId(), holder);
@@ -1018,8 +1033,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     }
 
     if (renamedFrom != null) {
-      // the old key holds nothing now, as if its feature had been deleted, and its listeners are told
-      removeFeature(renamedFrom, renamedFrom.feature.fs);
+      // the old key holds nothing now, but its holder stays, as for a key code has only asked for: another feature can
+      // be given the key, in this set even, and code holding the key, and its listeners, then have that one
+      // (repository.renamed_feature.code_holding_the_keys)
+      emptyHolder(renamedFrom, renamedFrom.feature.fs);
     }
 
     holder.setFeatureState(featureState);

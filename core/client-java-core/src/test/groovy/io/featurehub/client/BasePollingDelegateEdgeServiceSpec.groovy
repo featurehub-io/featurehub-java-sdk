@@ -443,4 +443,24 @@ class BasePollingDelegateEdgeServiceSpec extends Specification {
     then:
       0 * edge.contextChange(_, _)
   }
+
+  def "context_of_features: a #queued still waiting for a thread when the plan changes is never sent, only the change is"() {
+    given: "the pool's only thread is busy"
+      def requests = recorded()
+      def busy = new CountDownLatch(1)
+      requests.release.countDown()
+      inner.needsContextChange(_, _) >> true
+      executor.submit({ busy.await(5, TimeUnit.SECONDS) } as Runnable)
+    when:
+      def first = queued == 'poll' ? service.poll() : service.contextChange('plan=free,userkey=ling', 'sha-free')
+      def paid = service.contextChange('plan=paid,userkey=ling', 'sha-paid')
+      busy.countDown()
+      first.get(5, TimeUnit.SECONDS)
+      paid.get(5, TimeUnit.SECONDS)
+    then:
+      requests.made == ['plan=paid,userkey=ling']
+    where:
+      queued << ['context', 'poll']
+  }
+
 }

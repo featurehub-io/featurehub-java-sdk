@@ -131,6 +131,17 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
   private Readiness run(@NotNull Object me, @NotNull Callable<Future<Readiness>> first) {
     Callable<Future<Readiness>> request = first;
 
+    synchronized (edgeService) {
+      // the context changed while this waited for a thread: only the latest is asked for, as asking for the earlier one
+      // would make it current again (featurehub-protocol.yaml transport.context_of_features)
+      if (requester == me && pendingChange != null) {
+        final ContextChange latest = pendingChange;
+        pendingChange = null;
+        fetchingContext = latest.contextSha;
+        request = () -> request(latest);
+      }
+    }
+
     while (true) {
       Readiness readiness;
 
@@ -170,6 +181,13 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
     final CompletableFuture<Readiness> change = new CompletableFuture<>();
     waitingClients.add(change);
     return change;
+  }
+
+  /**
+   * Is a poll wanted now? Asked holding edgeService as the request is claimed, so none can start or finish meanwhile.
+   */
+  protected boolean pollDue() {
+    return true;
   }
 
   protected void prePollActivity() {
@@ -214,6 +232,10 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
     synchronized (edgeService) {
       if (requester != null) {
         return waitForRequest();
+      }
+
+      if (!pollDue()) {
+        return CompletableFuture.completedFuture(repo.getReadiness());
       }
 
       requester = me;

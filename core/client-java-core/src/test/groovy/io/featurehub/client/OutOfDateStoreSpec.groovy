@@ -176,4 +176,23 @@ class OutOfDateStoreSpec extends Specification {
     then:
       !repo.getFeat('isaan').exists()
   }
+
+  def "renamed_feature: a store's set with #what is rejected, and the feature stays under the key it is held with"() {
+    given:
+      repo.updateFeatures(held, EDGE)
+      resetTold()
+    when:
+      repo.updateFeatures(stored, 'redis-store')
+    then:
+      repo.getFeat(key).string == 'omu&co'
+      repo.getFeat(key).id == id1.toString()
+      configurationChanged == 0
+      oldTold == 0
+      newTold == 0
+    where:
+      what                                   | key         | held | stored
+      'an older version from before a rename' | 'kohn-kaen' | [feature(id1, 'kohn-kaen', 5, 'omu&co')] | [feature(id1, 'isaan', 4, 'omu&co')]
+      'a key a newer feature has'            | 'isaan'     | [feature(id1, 'isaan', 1, 'omu&co'), feature(id2, 'kohn-kaen', 4, 'juad')] | [feature(id1, 'kohn-kaen', 2, 'omu&co')]
+  }
+
 }
