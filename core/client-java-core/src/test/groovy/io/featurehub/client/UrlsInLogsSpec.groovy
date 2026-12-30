@@ -204,6 +204,14 @@ class UrlsInLogsSpec extends Specification {
       SafeLog.url('http://[::1]:8085/isaan') == 'http://[::1]:8085/isaan'
       SafeLog.url('http://[::1]/isaan') == 'http://[::1]/isaan'
       SafeLog.url('kwong:chago-secret@kwong.example.com').contains('cannot be read')
+      // protocol 1.28.3: a path with an @ is left out, and a URL that is not valid, or not http or https, is not logged
+      SafeLog.url('http://kwong:1/chago-secret@kwong.example.com/features/' + PASSWORD) == 'http://kwong:1'
+      ['kwong:chago-secret/isaan', 'kwong:chago-secret', 'http:/kwong:chago-secret@kwong.example.com',
+       'http:kwong:chago-secret@kwong.example.com', 'ftp://kwong:chago-secret@kwong.example.com/isaan',
+       'http://kwong:chago-secret@isaan host:1/isaan'].every { SafeLog.url(it).contains('cannot be read') }
+      SafeLog.url('HTTPS://isaan.example:443/api') == 'HTTPS://isaan.example:443/api'
+      // the known limit: a password that is only digits, with no host name, is a port
+      SafeLog.url('http://kwong:12345/isaan') == 'http://kwong:12345/isaan'
       SafeLog.error(new IOException(LEAK)) == 'java.io.IOException'
       SafeLog.error(new RuntimeException(LEAK, new IOException(LEAK))) == 'java.lang.RuntimeException (caused by java.io.IOException)'
       SafeLog.key('kwong_pastry-2.a') == 'kwong_pastry-2.a'

@@ -23,13 +23,19 @@ class UrlsInLogsSpec extends Specification {
   static final String CONTEXT_VALUE = 'lingling-secret'
   static final List<String> SECRETS = [PASSWORD, TOKEN, KEY_SECRET, CONTEXT_VALUE]
 
-  // hosts the HTTP client refuses (conformance urls-in-logs and stack-traces, protocol 1.28.2): a space in the host,
+  // mistyped hosts, most of which the HTTP client refuses (conformance urls-in-logs and stack-traces, protocol 1.28.2): a space in the host,
   // no http:// or https://, with and without a user and password, and a password with no host name, read as the port
   static final Map<String, String> REFUSED = [
     'a space in the host'                 : "http://kwong:${PASSWORD}@isaan host:1".toString(),
     'no http:// or https://'              : 'kwong.example.com',
     'a password and no http:// or https://': "kwong:${PASSWORD}@kwong.example.com".toString(),
     'a password and no host name'         : "http://kwong:${PASSWORD}/isaan".toString(),
+    // protocol 1.28.3: more mistyped hosts. A password with a slash in it ends up in the path
+    'a password and a path, nothing else' : "kwong:${PASSWORD}/isaan".toString(),
+    'a user and password, nothing else'   : "kwong:${PASSWORD}".toString(),
+    'a password with a slash in it'       : "http://kwong:1/${PASSWORD}@kwong.example.com".toString(),
+    'one slash after http:'               : "http:/kwong:${PASSWORD}@kwong.example.com".toString(),
+    'no slashes after http:'              : "http:kwong:${PASSWORD}@kwong.example.com".toString(),
   ]
 
   ServerSocket server
