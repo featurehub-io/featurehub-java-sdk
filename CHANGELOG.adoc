@@ -120,7 +120,9 @@ Changed behaviour:
   logged as the port: it cannot be told from one.
 - A readiness listener is told a change only if it is still true when its turn comes, as listeners are told from a
   queue: one told after a connection was replaced is not told the old readiness (a late `Ready` or `Stale`). The
-  change that replaced it is told next, so the last readiness heard is still the current one.
+  change that replaced it is told next, so the last readiness heard is still the current one. This is checked for each
+  listener, as one may change readiness when it is told. Closing tells each listener `Stale` and then `NotReady` if it
+  last heard `Ready`, so a `Stale` still waiting to be told when the repository closes is not lost.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

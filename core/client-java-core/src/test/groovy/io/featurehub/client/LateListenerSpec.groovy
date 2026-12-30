@@ -56,4 +56,35 @@ class LateListenerSpec extends Specification {
     then:
       told == [Readiness.Ready, Readiness.Stale]
   }
+
+  def "a listener that changes readiness when it is told Ready: the listener after it is not told the Ready that is no longer true"() {
+    given: "ling's first listener, told Ready, marks the environment stale"
+      List<Readiness> second = new CopyOnWriteArrayList<>()
+      repo.addReadinessListener({ r -> if (r == Readiness.Ready) repo.markEnvironmentStale() })
+      repo.addReadinessListener({ second << it })
+      runQueued()
+      second.clear()
+    when:
+      repo.updateFeatures(features('isaan'), 'first')
+      runQueued()
+    then:
+      repo.readiness == Readiness.Stale
+      told == [Readiness.Ready, Readiness.Stale]
+      second == [Readiness.Stale]
+  }
+
+  def "closing with a Stale still to be told: a listener that last heard Ready hears Stale, then NotReady"() {
+    given: "ling's features have arrived and the listener has been told Ready"
+      repo.updateFeatures(features('isaan'), 'first')
+      runQueued()
+      assert told == [Readiness.Ready]
+    when: "her plan changes, and the repository is closed before the listener is told Stale"
+      repo.contextChanging()
+      def closing = Thread.start { repo.close() }
+      while (repo.readiness != Readiness.NotReady) { Thread.sleep(5) }
+      // close() waits for the queue, so the queue is run here, after close() has added its own task
+      while (closing.alive) { runQueued(); Thread.sleep(5) }
+    then:
+      told == [Readiness.Ready, Readiness.Stale, Readiness.NotReady]
+  }
 }

@@ -54,6 +54,9 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private static class Callback<T> implements RepositoryEventHandler {
     private final List<Callback<T>> handlers;
     public final Consumer<T> callback;
+    // what this listener was last told, so close() can tell it Stale before NotReady if it last heard Ready. Only
+    // read and written by the task telling the listeners, which can run on more than one thread in turn
+    @Nullable volatile T lastTold;
 
     public Callback(List<Callback<T>> handlers, Consumer<T> callback) {
       this.handlers = handlers;
@@ -711,21 +714,21 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     // the features are cleared: Ready goes to Stale then NotReady, never straight to NotReady. They are told after
     // any change still waiting to be told, so the last a listener hears is NotReady
     synchronized (stateLock) {
-      final List<Readiness> changes = new ArrayList<>();
-
-      if (readiness == Readiness.Ready) {
-        changes.add(Readiness.Stale);
-      }
-
-      if (readiness != Readiness.NotReady) {
-        changes.add(Readiness.NotReady);
-      }
-
       readiness = Readiness.NotReady;
 
-      // the listeners now, as they are cleared below
+      // the listeners now, as they are cleared below. Each is told from what it last heard, not from what readiness
+      // was: a Stale still waiting to be told is dropped, as it is no longer true, so one that last heard Ready is
+      // told Stale here
       final List<Callback<Readiness>> listeners = new ArrayList<>(readinessListeners);
-      notifications.add(() -> changes.forEach(r -> listeners.forEach(rl -> tell(rl.callback, r))));
+      notifications.add(() -> listeners.forEach(rl -> {
+        if (rl.lastTold == Readiness.Ready) {
+          tellReadiness(rl, Readiness.Stale);
+        }
+
+        if (rl.lastTold != null && rl.lastTold != Readiness.NotReady) {
+          tellReadiness(rl, Readiness.NotReady);
+        }
+      }));
     }
 
     // told before close returns, unless a listener is slow: it then hears them on the thread telling it
@@ -758,9 +761,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
     synchronized (stateLock) {
       callback = new Callback<>(readinessListeners, rl);
+      final Callback<Readiness> told = callback;
       final Readiness current = readiness;
       // let it know what the current state is
-      notifications.add(() -> tell(rl, current));
+      notifications.add(() -> tellReadiness(told, current));
     }
 
     notifications.start();
@@ -785,14 +789,25 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       // told only if still true: a listener told after a connection was replaced, of what was applied before it, is
       // told nothing the repository no longer is (featurehub-protocol.yaml
       // transport.replaced_connection.nothing_from_the_old_one). The change that replaced it is told next
-      if (changedTo != null && readiness == changedTo) {
-        readinessListeners.forEach(rl -> tell(rl.callback, changedTo));
+      if (changedTo != null) {
+        // checked for each listener, as one may change readiness when it is told (repository.connection_events
+        // .still_true)
+        readinessListeners.forEach(rl -> {
+          if (readiness == changedTo) {
+            tellReadiness(rl, changedTo);
+          }
+        });
       }
 
       if (event != null) {
         connectionEventListeners.forEach(cl -> tell(cl.callback, event));
       }
     });
+  }
+
+  private void tellReadiness(@NotNull Callback<Readiness> listener, @NotNull Readiness value) {
+    listener.lastTold = value;
+    tell(listener.callback, value);
   }
 
   // a listener that throws is logged, and the others are still told

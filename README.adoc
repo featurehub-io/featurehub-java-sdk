@@ -277,6 +277,10 @@ retrying. This requires operator intervention (fix the key or server configurati
 Once your SDK has the list of features it goes into `Ready`. It only ever becomes `Failed` from `NotReady`: if the
 connection stops for good after features have arrived, it becomes `Stale` and keeps serving them.
 
+`Stale` means there are features to use. A readiness listener is told only what is still true when its turn comes,
+so if the first response brings features and also stops the connection, the listener may be told `Stale` without
+ever being told `Ready`. Code waiting for the first features should go on for `Stale` as well as `Ready`.
+
 To tell the two reasons for stopping apart, listen for connection events. Each is sent once, a listener added
 later is told about any that already happened, and they come after the readiness change:
 
