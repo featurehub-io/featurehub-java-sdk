@@ -782,7 +782,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     log.trace("broadcasting readiness {} and connection event {}", changedTo, event);
 
     notifications.add(() -> {
-      if (changedTo != null) {
+      // told only if still true: a listener told after a connection was replaced, of what was applied before it, is
+      // told nothing the repository no longer is (featurehub-protocol.yaml
+      // transport.replaced_connection.nothing_from_the_old_one). The change that replaced it is told next
+      if (changedTo != null && readiness == changedTo) {
         readinessListeners.forEach(rl -> tell(rl.callback, changedTo));
       }
 

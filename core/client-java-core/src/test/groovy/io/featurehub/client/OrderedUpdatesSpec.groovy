@@ -64,20 +64,22 @@ class OrderedUpdatesSpec extends Specification {
       release.countDown()
   }
 
-  def "a readiness listener is told each change in turn, so the last it hears is the current one"() {
+  def "a readiness listener is told the changes in turn, so the last it hears is the current one"() {
     given:
-      def heard = new CountDownLatch(3)
+      def heard = new CountDownLatch(1)
       repo.addReadinessListener({ r ->
-        if (r == Readiness.Ready) Thread.sleep(200)
+        if (r == Readiness.NotReady) Thread.sleep(200)
         told << r.name()
-        heard.countDown()
+        if (r == Readiness.Stale) heard.countDown()
       })
     when: "the features arrive, and at once the environment is stale"
       repo.updateFeatures([feature('ling')], 'streaming')
       repo.markEnvironmentStale()
     then:
       heard.await(5, TimeUnit.SECONDS)
-      told == ['NotReady', 'Ready', 'Stale']
+      // Ready is told only if it is still true when its turn comes (protocol 1.28.5 nothing_from_the_old_one)
+      told == ['NotReady', 'Stale'] || told == ['NotReady', 'Ready', 'Stale']
+      told.last() == repo.readiness.name()
   }
 
   def "an invalid feature in a set is not passed on, so snapshots can still be made"() {

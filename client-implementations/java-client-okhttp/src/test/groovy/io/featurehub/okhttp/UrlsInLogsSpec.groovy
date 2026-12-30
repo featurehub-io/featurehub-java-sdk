@@ -45,6 +45,8 @@ class UrlsInLogsSpec extends Specification {
     'a password with a slash and a #'     : "http://kwong:1/${PASSWORD}#word@kwong.example.com".toString(),
     'a password as the host name'         : "kwong://${PASSWORD}/isaan".toString(),
     'no scheme, and a password as the host': "//${PASSWORD}/isaan".toString(),
+    // protocol 1.28.5: a host name with a % in it
+    'a password and %40 in the host name' : "http://${PASSWORD}%40kwong.example.com/".toString(),
   ]
 
   MockWebServer server = new MockWebServer()

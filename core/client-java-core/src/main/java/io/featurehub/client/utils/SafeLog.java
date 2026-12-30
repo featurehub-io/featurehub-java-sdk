@@ -73,7 +73,8 @@ public final class SafeLog {
     final String safe = scheme + "://" + authority;
 
     try {
-      new URI(safe);
+      // a server's host name and port, not a registry name (http://password%40host, whose host is not valid)
+      new URI(safe).parseServerAuthority();
     } catch (URISyntaxException e) {
       return CANNOT_BE_READ;
     }
