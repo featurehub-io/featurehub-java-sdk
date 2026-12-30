@@ -29,6 +29,16 @@ public class UsageAdapter {
     });
   }
 
+  /**
+   * Stops listening to this adapter's repository, and gives its plugins to a new adapter listening to another.
+   */
+  public UsageAdapter moveTo(InternalFeatureRepository repo) {
+    close();
+    final UsageAdapter moved = new UsageAdapter(repo);
+    moved.plugins.addAll(plugins);
+    return moved;
+  }
+
   public void registerPlugin(UsagePlugin plugin) {
     plugins.add(plugin);
   }

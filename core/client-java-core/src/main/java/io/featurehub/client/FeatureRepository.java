@@ -43,6 +43,28 @@ public interface FeatureRepository {
   @NotNull Readiness getReadiness();
 
   /**
+   * @return true once the connection updating this repository has permanently failed (featurehub-protocol.yaml
+   * repository.connection_failed). Before any features readiness is then Failed, after them Stale.
+   */
+  boolean isConnectionFailed();
+
+  /**
+   * @return true once FeatureHub has said the environment is stale and will send no further updates
+   * (featurehub-protocol.yaml repository.environment_stale).
+   */
+  boolean isEnvironmentStale();
+
+  /**
+   * Listens for the connection events (connection failed, environment stale). Each is told once, after any readiness
+   * change it causes; a listener added after one has happened is told it at once (connection failed before
+   * environment stale if both have). A listener that throws does not stop the others being told.
+   *
+   * @param listener - the listener
+   * @return a handler to cancel the listener with
+   */
+  @NotNull RepositoryEventHandler addConnectionEventListener(@NotNull Consumer<ConnectionEvent> listener);
+
+  /**
    * Lets the SDK override the configuration of the JSON mapper in case they have special techniques they use.
    *
    * @param jsonConfigObjectMapper - an ObjectMapper configured for client use. This defaults to the same one

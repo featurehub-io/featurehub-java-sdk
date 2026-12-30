@@ -59,6 +59,12 @@ public class FeatureHubSource {
     config = new EdgeFeatureHubConfig(featureHubUrl, sdkKey)
       .registerValueInterceptor(new SystemPropertyValueInterceptor());
 
+    // this server handles many users: a server-evaluated key is for one user, always
+    if (config.isServerEvaluation()) {
+      throw new IllegalStateException("this server handles many users, so it needs a client-evaluated API key "
+        + "(one with a *): a server-evaluated key is for one user");
+    }
+
     if (segmentWriteKey.isPresent()) {
       final SegmentUsagePlugin segmentUsagePlugin = new SegmentUsagePlugin(segmentWriteKey.get(),
         List.of(new SegmentMessageTransformer(Message.Type.values(), () -> {

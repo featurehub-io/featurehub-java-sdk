@@ -7,17 +7,13 @@ import java.util.jar.Manifest;
 
 public class SdkVersion {
   private static final String VERSION = "FeatureHub-SDK-Version";
-  private static String version = null;
-  private static String constructedVariant = null;
+  // the same for every client in the JVM, unlike the client's name
+  private static volatile String version = null;
 
   public static String SSE_API_VERSION = "1.1.3";
 
   public static String sdkVersionHeader(String variant) {
-    if (constructedVariant == null) {
-      constructedVariant = variant + "," + sdkVersion() + "," + SSE_API_VERSION;
-    }
-
-    return constructedVariant;
+    return variant + "," + sdkVersion() + "," + SSE_API_VERSION;
   }
 
   public static String sdkVersion() {
@@ -41,6 +37,8 @@ public class SdkVersion {
     } catch (IOException ignored) {
     }
 
-    return "<UNKNOWN>";
+    // remembered too, as this is asked for on every request
+    version = "<UNKNOWN>";
+    return version;
   }
 }

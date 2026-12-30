@@ -1,13 +1,12 @@
 package todo.backend;
 
-import cd.connect.app.config.ConfigKey;
-import cd.connect.app.config.DeclaredConfigResolver;
 import cd.connect.lifecycle.ApplicationLifecycleManager;
 import cd.connect.lifecycle.LifecycleStatus;
 import com.segment.analytics.messages.Message;
 import io.featurehub.client.EdgeFeatureHubConfig;
 import io.featurehub.client.FeatureHubConfig;
 import io.featurehub.client.interceptor.SystemPropertyValueInterceptor;
+import io.featurehub.client.snapshot.SnapshotHandler;
 import io.featurehub.sdk.usageadapter.opentelemetry.OpenTelemetryUsagePlugin;
 import io.featurehub.sdk.usageadapter.segment.SegmentAnalyticsSource;
 import io.featurehub.sdk.usageadapter.segment.SegmentMessageTransformer;
@@ -17,21 +16,17 @@ import org.jetbrains.annotations.Nullable;
 import java.util.List;
 
 public class FeatureHubSource implements FeatureHub {
-  String featureHubUrl = FeatureHubConfig.getRequiredConfig("feature-service.host");
-  String sdkKey = FeatureHubConfig.getRequiredConfig("feature-service.api-key");
   String segmentWriteKey = FeatureHubConfig.getConfig("segment.write-key");
-  String client = FeatureHubConfig.getConfig("feature-service.client", "sse"); // sse, rest, rest-poll
-  @ConfigKey()
   Boolean openTelemetryEnabled = Boolean.parseBoolean(FeatureHubConfig.getConfig("feature-service.opentelemetry.enabled", "false"));
-  @ConfigKey()
-  Integer pollInterval = Integer.parseInt(FeatureHubConfig.getConfig("feature-service.poll-interval-seconds", "1")); // in seconds
 
   @Nullable SegmentAnalyticsSource segmentAnalyticsSource;
+  @Nullable SnapshotHandler snapshotHandler;
 
   private final FeatureHubConfig config;
 
   public FeatureHubSource() {
-    config = new EdgeFeatureHubConfig(featureHubUrl, sdkKey)
+    // FEATUREHUB_EDGE_URL, FEATUREHUB_CLIENT_API_KEY, FEATUREHUB_CONNECT_TYPE... or the older system properties
+    config = FeatureHubSetup.config()
       .registerValueInterceptor(new SystemPropertyValueInterceptor());
 
     if (segmentWriteKey != null) {
@@ -47,16 +42,8 @@ public class FeatureHubSource implements FeatureHub {
       config.registerUsagePlugin(new OpenTelemetryUsagePlugin());
     }
 
-    // Do this if you wish to force the connection to stay open.
-    if (client.equals("sse")) {
-      config.streaming();
-    } else if (client.equals("rest") || client.equals("rest-passive")) {
-      config.restPassive(pollInterval);
-    } else if (client.equals("rest-poll") || client.equals("rest-active")) {
-      config.restActive(pollInterval);
-    } else {
-      throw new RuntimeException("Unknown featurehub client");
-    }
+    // GET /features: created before the connection starts, so it sees FeatureHub's first features
+    snapshotHandler = FeatureHubSetup.snapshots(config);
 
     config.init();
 
@@ -75,6 +62,11 @@ public class FeatureHubSource implements FeatureHub {
   @Override
   public SegmentAnalyticsSource segmentAnalytics() {
     return segmentAnalyticsSource;
+  }
+
+  @Override
+  public @Nullable SnapshotHandler snapshotHandler() {
+    return snapshotHandler;
   }
 
   public void close() {

@@ -24,13 +24,9 @@ abstract class YamlSpecBase extends Specification {
     internalRepo.getJsonObjectMapper() >> jsonMapper
     jsonMapper.writeValueAsString(_) >> { args ->
       def obj = args[0]
-      if (obj instanceof Map) {
-        def entries = obj.collect { k, v -> "\"${k}\":\"${v}\"" }.join(',')
-        return "{${entries}}"
-      } else if (obj instanceof List) {
-        def items = obj.collect { "\"${it}\"" }.join(',')
-        return "[${items}]"
-      }
+      // maps and lists are written by the SDK, which only asks for keys and simple values
+      assert !(obj instanceof Map || obj instanceof Collection)
+      if (obj instanceof Number || obj instanceof Boolean) return obj.toString()
       return "\"${obj}\""
     }
   }

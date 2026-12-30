@@ -32,6 +32,13 @@ class JedisPoolAdapter implements RedisStoreAdapter {
   }
 
   @Override
+  public @NotNull String[] readTogether(@NotNull String dataKey, @NotNull String shaKey) {
+    try (Jedis jedis = pool.getResource()) {
+      return jedis.mget(dataKey, shaKey).toArray(new String[0]);
+    }
+  }
+
+  @Override
   public void set(@NotNull String key, @NotNull String value) {
     try (Jedis jedis = pool.getResource()) {
       jedis.set(key, value);
@@ -52,7 +59,7 @@ class JedisPoolAdapter implements RedisStoreAdapter {
       String[] newValues = computeNew.apply(new String[]{currentData, currentSha});
       if (newValues == null) {
         jedis.unwatch();
-        return false;
+        return true;
       }
 
       Transaction tx = jedis.multi();

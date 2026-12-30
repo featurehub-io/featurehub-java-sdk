@@ -1,5 +1,6 @@
 package io.featurehub.client.usage;
 
+import io.featurehub.client.EdgeFeatureHubConfig;
 import io.featurehub.client.EvaluatedFeature;
 import io.featurehub.sse.model.FeatureState;
 import io.featurehub.sse.model.FeatureValueType;
@@ -65,18 +66,24 @@ public class FeatureHubUsageValue {
     return type;
   }
 
+  /**
+   * @return the feature's environment, or {@link EdgeFeatureHubConfig#NO_API_KEY_ENVIRONMENT_ID} if it came without one
+   */
   public @NotNull UUID getEnvironmentId() {
     return environmentId;
   }
 
   public FeatureHubUsageValue(@NotNull EvaluatedFeature value) {
     FeatureState featureState = Objects.requireNonNull(value.getFeatureState());
-    this.id = featureState.getId().toString();
+    // a feature that didn't come from FeatureHub may have no id
+    this.id = featureState.getId() == null ? "" : featureState.getId().toString();
     this.key = featureState.getKey();
     this.rawValue = value.getValue();
     this.type = Objects.requireNonNull(featureState.getType());
     this.value = convert(this.rawValue, this.type);
-    this.environmentId = Objects.requireNonNull(featureState.getEnvironmentId());
+    // optional: another SDK's server may leave it out of its snapshots
+    this.environmentId = featureState.getEnvironmentId() == null ?
+      EdgeFeatureHubConfig.NO_API_KEY_ENVIRONMENT_ID : featureState.getEnvironmentId();
     this.strategyId = value.getStrategyId();
   }
 }

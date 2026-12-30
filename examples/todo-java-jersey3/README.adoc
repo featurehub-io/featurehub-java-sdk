@@ -1,25 +1,49 @@
 = ToDo Jersey3 Example
 
-This is an example of wiring up using Jersey3 instead of Jersey2. The same
-settings apply.
+This is an example of wiring up using Jersey3 instead of Jersey2. The same settings apply to both. It is the todo
+server the end to end tests run against (see the root `Dockerfile` and `.github/workflows/e2e-tests.yaml`), and
+answers the todo API every FeatureHub SDK's todo server does (`examples/todo-java-shared/todo-api.yaml`) on port 8099.
 
-It is expected that this is run in the IDE by default as it is not packaged. The
-test will load system properties.
+It can be run in the IDE, or as a container:
+
+[source,bash]
+----
+docker build -t todo-server .
+docker run -p 8099:8099 -e FEATUREHUB_EDGE_URL=http://localhost:8085 \
+  -e FEATUREHUB_CLIENT_API_KEY=6c7f2a3e-1b4d-4f8a-9e2c-5d0b7a1c3f9e/abc123def456 todo-server
+----
+
+== Environment variables
+
+With `FEATUREHUB_EDGE_URL` set, the SDK's own environment variables configure it (see the root README):
+
+- `FEATUREHUB_EDGE_URL` and `FEATUREHUB_CLIENT_API_KEY` - where FeatureHub is, and a client evaluated key (do not
+  use a server evaluated key for web servers).
+- `FEATUREHUB_CONNECT_TYPE` (`streaming`, `active` or `passive`) and `FEATUREHUB_CONNECT_INTERVAL` (e.g. `30s`) -
+  how it gets its features; it streams if neither is set.
+- `FEATUREHUB_CLIENT` - `jersey` (the default) or `okhttp`, the client library it connects with.
 
 == System Properties
 
-The system properties it honours are:
+Without `FEATUREHUB_EDGE_URL`, the older system properties are read:
 
 - `feature-service.host` - the http/https location of your featurehub server minus the `/features` part.
 - `feature-service.api-key` - the client eval key, do not use a server eval key for web servers.
 - `segment.write-key` - a segment key if you have one
 - `feature-service.client`, defaultValue = `sse` - valid values are sse, rest (passive poll, poll only if features are evaluated and polling interval has expired) and rest-poll (continuous poll).
 - `feature-service.opentelemetry.enabled`, defaultValue = `false` - you have an otel server and have set the env vars it requires, this turns instrumentation on.
-- `feature-service.poll-interval-seconds`, defaultValue = `1` - how many seconds should expire between polls (or poll expiry interval for passive polls).
+- `feature-service.poll-interval-seconds`, defaultValue = `5` - how many seconds should expire between polls (or poll expiry interval for passive polls).
+
+== Serving features
+
+`GET /features` serves the features the server has to its own clients (FeatureHub's feature snapshot protocol): the
+query parameters are the context they are evaluated for (`/features?userkey=user-123&country=nz`). With the
+`snapshot.serve-strategies` system property (or `SNAPSHOT_SERVE_STRATEGIES`) set to `true`, a request with no query
+parameters gets the features with their rollout strategies, for clients that evaluate them themselves. A client can
+read them with `EdgeFeatureHubConfig.forFeaturesUrl("http://localhost:8099/features")`.
 
 == Running Redis tests
 
 It is recommended when running server tests for Redis, run the main one on 8099 and then call `/heath/disable` on it, which will turn off edge but keep Redis alive. Run a second one with a `SERVER.PORT` environment variable of 8100 which
 keeps its edge connection and keeps updating redis. Then run the cukes and they
 will run happily.
-

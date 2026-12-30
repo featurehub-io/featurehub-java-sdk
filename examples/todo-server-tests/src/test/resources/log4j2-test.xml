@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration>
+  <Appenders>
+    <Console name="STDOUT" target="SYSTEM_OUT">
+      <PatternLayout pattern="%d{HH:mm:ss.SSS} [%t] %-5level %logger{36} - %msg%n"/>
+    </Console>
+  </Appenders>
+  <Loggers>
+    <!-- what this SDK's client asked for and got, so a failure in CI can be explained -->
+    <Logger name="io.featurehub" level="trace"/>
+    <Logger name="todo.e2e" level="info"/>
+    <!-- reports every value read, twice a second -->
+    <Logger name="io.featurehub.client.BaseClientContext" level="info"/>
+    <Root level="warn">
+      <AppenderRef ref="STDOUT"/>
+    </Root>
+  </Loggers>
+</Configuration>

@@ -12,6 +12,7 @@ import org.slf4j.LoggerFactory;
 import todo.api.TodoService;
 import todo.backend.FeatureHub;
 import todo.backend.FeatureHubClientContextThreadLocal;
+import todo.backend.TodoTitles;
 import todo.model.Todo;
 
 import java.util.List;
@@ -46,37 +47,9 @@ public class TodoResource implements TodoService {
     return todoList;
   }
 
+  // featurehub-sdk-docs todo-server-tests.yaml todo_api.title_processing
   private String processTitle(ClientContext fhClient, String title) {
-    if (title == null) {
-      return null;
-    }
-
-    if (fhClient == null) {
-      return title;
-    }
-
-    if (fhClient.isSet("FEATURE_STRING") && "buy".equals(title)) {
-      title = title + " " + fhClient.feature("FEATURE_STRING").getString();
-      log.debug("Processes string feature: {}", title);
-    }
-
-    if (fhClient.isSet("FEATURE_NUMBER") && title.equals("pay")) {
-      title =  title + " " + fhClient.feature("FEATURE_NUMBER").getNumber().toString();
-      log.debug("Processed number feature {}", title);
-    }
-
-    if (fhClient.isSet("FEATURE_JSON") && title.equals("find")) {
-      final Map feature_json = fhClient.feature("FEATURE_JSON").getJson(Map.class);
-      title = title + " " + feature_json.get("foo").toString();
-      log.debug("Processed JSON feature {}", title);
-    }
-
-    if (fhClient.isEnabled("FEATURE_TITLE_TO_UPPERCASE")) {
-      title = title.toUpperCase();
-      log.debug("Processed boolean feature {}", title);
-    }
-
-    return title;
+    return TodoTitles.process(fhClient, title);
   }
 
   @NotNull private ClientContext fhClient(String user) {
@@ -92,8 +65,6 @@ public class TodoResource implements TodoService {
         // this should have the current user's details augmented into it
         featureHub.segmentAnalytics().getAnalytics().enqueue(IdentifyMessage.builder().userId(user));
       }
-
-      context.feature("SUBMIT_COLOR_BUTTON").isSet();
 
       return context;
     } catch (Exception e) {

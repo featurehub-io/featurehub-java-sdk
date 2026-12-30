@@ -65,12 +65,16 @@ import java.util.Properties;
  * @see <a href="https://cwiki.apache.org/confluence/display/MAVENOLD/Versioning">"Versioning" on Maven Wiki</a>
  */
 
+/**
+ * @deprecated no longer used by the matchers, which follow SemVer 2.0.0 ({@link SemanticVersion}); Maven
+ * ordering is not SemVer precedence (it knows qualifiers such as "alpha" and "sp", and 1.0 equals 1).
+ */
+@Deprecated
 public class SemanticVersionComparable implements Comparable<SemanticVersionComparable> {
 
   private static final int MAX_INTITEM_LENGTH = 9;
 
   private static final int MAX_LONGITEM_LENGTH = 18;
-  public static final String INVALID_ITEM = "invalid item: ";
 
   private String value;
 
@@ -140,7 +144,7 @@ public class SemanticVersionComparable implements Comparable<SemanticVersionComp
           return 1; // 1.1 > 1-1
 
         default:
-          throw new IllegalStateException(INVALID_ITEM + item.getClass());
+          throw new IllegalStateException("invalid item: " + item.getClass());
       }
     }
 
@@ -213,7 +217,7 @@ public class SemanticVersionComparable implements Comparable<SemanticVersionComp
           return 1; // 1.1 > 1-1
 
         default:
-          throw new IllegalStateException(INVALID_ITEM + item.getClass());
+          throw new IllegalStateException("invalid item: " + item.getClass());
       }
     }
 
@@ -285,7 +289,7 @@ public class SemanticVersionComparable implements Comparable<SemanticVersionComp
           return 1; // 1.1 > 1-1
 
         default:
-          throw new IllegalStateException(INVALID_ITEM + item.getClass());
+          throw new IllegalStateException("invalid item: " + item.getClass());
       }
     }
 
@@ -406,7 +410,7 @@ public class SemanticVersionComparable implements Comparable<SemanticVersionComp
           return -1; // 1.any < 1-1
 
         default:
-          throw new IllegalStateException(INVALID_ITEM + item.getClass());
+          throw new IllegalStateException("invalid item: " + item.getClass());
       }
     }
 
@@ -508,7 +512,7 @@ public class SemanticVersionComparable implements Comparable<SemanticVersionComp
           return 0;
 
         default:
-          throw new IllegalStateException(INVALID_ITEM + item.getClass());
+          throw new IllegalStateException("invalid item: " + item.getClass());
       }
     }
 
@@ -620,19 +624,18 @@ public class SemanticVersionComparable implements Comparable<SemanticVersionComp
   }
 
   private static Item parseItem(boolean isDigit, String buf) {
-    if (!isDigit) {
-      return new StringItem(buf, false);
+    if (isDigit) {
+      buf = stripLeadingZeroes(buf);
+      if (buf.length() <= MAX_INTITEM_LENGTH) {
+        // lower than 2^31
+        return new IntItem(buf);
+      } else if (buf.length() <= MAX_LONGITEM_LENGTH) {
+        // lower than 2^63
+        return new LongItem(buf);
+      }
+      return new BigIntegerItem(buf);
     }
-    buf = stripLeadingZeroes(buf);
-    if (buf.length() <= MAX_INTITEM_LENGTH) {
-      // lower than 2^31
-      return new IntItem(buf);
-    }
-    if (buf.length() <= MAX_LONGITEM_LENGTH) {
-      // lower than 2^63
-      return new LongItem(buf);
-    }
-    return new BigIntegerItem(buf);
+    return new StringItem(buf, false);
   }
 
   private static String stripLeadingZeroes(String buf) {
@@ -708,7 +711,7 @@ public class SemanticVersionComparable implements Comparable<SemanticVersionComp
 
       if (prev != null) {
         int compare = prev.compareTo(c);
-        System.out.println("   " + prev + ' '
+        System.out.println("   " + prev.toString() + ' '
           + ((compare == 0) ? "==" : ((compare < 0) ? "<" : ">")) + ' ' + version);
       }
 

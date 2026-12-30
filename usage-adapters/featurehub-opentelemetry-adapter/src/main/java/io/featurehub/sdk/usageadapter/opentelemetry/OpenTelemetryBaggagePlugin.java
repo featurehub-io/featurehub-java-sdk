@@ -78,7 +78,8 @@ public class OpenTelemetryBaggagePlugin extends UsagePlugin {
   }
 
   private static void makeCurrent(String fhub) {
-    log.trace("otel-baggage plugin: setting fhub='{}'", fhub);
+    // the values are not logged (featurehub-protocol.yaml featurehub_edge.request_url.in_logs)
+    log.trace("otel-baggage plugin: setting fhub");
     Baggage newBaggage = Baggage.current().toBuilder()
         .put(OpenTelemetryFeatureInterceptor.BAGGAGE_KEY, fhub)
         .build();

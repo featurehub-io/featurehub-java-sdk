@@ -1,403 +1,951 @@
 package io.featurehub.sdk.redis
 
 import io.featurehub.client.FeatureHubConfig
+import io.featurehub.client.FeatureSetSha
 import io.featurehub.client.InternalFeatureRepository
-import io.featurehub.javascript.JavascriptObjectMapper
+import io.featurehub.javascript.Jackson2ObjectMapper
 import io.featurehub.sse.model.FeatureState
 import io.featurehub.sse.model.FeatureValueType
 import spock.lang.Specification
 
+import java.util.concurrent.Executor
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.function.Function
 
+/**
+ * feature-store.yaml redis_store, against an in-memory Redis whose writes another "process" can interrupt.
+ */
 class RedisSessionStoreSpec extends Specification {
+  static class FakeRedis implements RedisStoreAdapter {
+    Map<String, String> values = [:]
+    int writes = 0
+    // run before a watched update writes, as another process would: returning true interrupts it
+    Closure<Boolean> otherProcess = { false }
+    // run as a key is read, before its value is returned: FeatureHub answering meanwhile, or Redis failing
+    Closure onGet = { String key -> }
 
-  RedisStoreAdapter adapter = Mock()
-  FeatureHubConfig config = Mock()
-  InternalFeatureRepository repo = Mock()
-  JavascriptObjectMapper mapper = Mock()
-  ScheduledExecutorService scheduler = Mock()
+    // every command sent, by name: a read-only store only reads
+    List<String> commands = []
+    // run as both keys are read together, before their values are returned
+    Closure onReadTogether = { }
 
-  UUID envId = UUID.randomUUID()
-  String dataKey
-  String shaKey
+    @Override String get(String key) { commands << 'GET'; onGet(key); values[key] }
+    @Override void set(String key, String value) { commands << 'SET'; values[key] = value }
 
-  def setup() {
-    dataKey = "featurehub_${envId}"
-    shaKey  = "featurehub_${envId}_sha"
-    config.getEnvironmentId() >> envId
-    config.getInternalRepository() >> repo
-    repo.execute { Runnable cmd -> cmd.run() }
-    repo.getJsonObjectMapper() >> mapper
-    // Note: adapter.get(dataKey) is NOT stubbed here — Spock returns null by default,
-    // so loadFromRedis() exits early in tests that don't need it.
-  }
+    @Override
+    String[] readTogether(String dataKey, String shaKey) {
+      commands << 'MGET'
+      onReadTogether()
+      [values[dataKey], values[shaKey]] as String[]
+    }
 
-  /** Builds a store whose scheduler is replaced with the test mock. */
-  private RedisSessionStore buildStore(RedisSessionStoreOptions opts = RedisSessionStoreOptions.defaults()) {
-    return new RedisSessionStore(adapter, config, opts) {
-      @Override
-      ScheduledExecutorService buildScheduler() { return scheduler }
+    @Override
+    boolean watchedUpdate(String dataKey, String shaKey, Function<String[], String[]> computeNew) {
+      commands << 'WATCH'
+      def result = computeNew.apply([values[dataKey], values[shaKey]] as String[])
+      if (result == null) return true
+      if (otherProcess()) return false
+      values[dataKey] = result[0]
+      values[shaKey] = result[1]
+      writes++
+      return true
     }
   }
 
-  private static FeatureState feature(String key, UUID id, long version,
-      FeatureValueType type = FeatureValueType.BOOLEAN) {
-    return new FeatureState()
-        .id(id)
-        .key(key)
-        .version(version)
-        .type(type)
-        .value(type == FeatureValueType.BOOLEAN ? Boolean.TRUE : 'val')
-        .l(false)
+  FakeRedis redis = new FakeRedis()
+  FeatureHubConfig config = Mock()
+  InternalFeatureRepository repo = Mock()
+  def mapper = new Jackson2ObjectMapper()
+  ScheduledExecutorService scheduler = Mock()
+  List<String> apiKeys = ['ling*orm']
+  UUID envId = UUID.fromString("a1b2c3d4-0000-4000-8000-000000000001")
+  String dataKey = "featurehub_${envId}"
+  String shaKey = "featurehub_${envId}_sha"
+
+  UUID lingId = UUID.fromString("00000000-0000-4000-8000-00000000000a")
+  UUID ormId = UUID.fromString("00000000-0000-4000-8000-00000000000b")
+  UUID pastryId = UUID.fromString("00000000-0000-4000-8000-00000000000c")
+
+  def setup() {
+    config.getEnvironmentId() >> envId
+    config.getInternalRepository() >> repo
+    config.apiKeys() >> { apiKeys }
+    repo.getJsonObjectMapper() >> mapper
+    // as the interface does by default, so the tests see what is loaded
+    repo.updateFeaturesFromStore(*_) >> { store, features, source ->
+      def set = features.apply(-1)
+      if (set != null) repo.updateFeatures(set, source)
+      return set != null
+    }
   }
 
-  // --- startup load ---
+  private RedisSessionStore store(RedisSessionStoreOptions opts = RedisSessionStoreOptions.builder().backoffTimeoutMs(0).build()) {
+    return new RedisSessionStore(redis, config, opts) {
+      @Override
+      ScheduledExecutorService buildScheduler() { return scheduler }
 
-  def "constructor does nothing when Redis data key returns null"() {
-    // adapter.get(dataKey) returns null by default (no stub needed)
+      // written as the update arrives, so each test sees the result straight away
+      @Override
+      Executor buildWriter() { return { Runnable r -> r.run() } as Executor }
+    }
+  }
+
+  private static FeatureState feature(UUID id, String key, long version, Object value = true) {
+    new FeatureState().id(id).key(key).version(version).l(false)
+      .type(value instanceof Boolean ? FeatureValueType.BOOLEAN : FeatureValueType.STRING).value(value)
+  }
+
+  private void inRedis(List<FeatureState> features) {
+    redis.values[dataKey] = mapper.writeValueAsString(features)
+    redis.values[shaKey] = FeatureSetSha.sha(features)
+  }
+
+  private List<FeatureState> stored() {
+    mapper.readFeatureStates(redis.values[dataKey])
+  }
+
+  private Map<String, Long> storedVersions() {
+    stored().collectEntries { [(it.key): it.version] }
+  }
+
+  def "attach: features in Redis are loaded into the repository from the redis-store source"() {
+    given:
+      inRedis([feature(lingId, "ling", 2)])
     when:
-      buildStore()
+      def s = store()
     then:
-      0 * repo.updateFeatures(_, _)
+      1 * repo.updateFeatures({ it*.key == ["ling"] }, "redis-store")
       1 * repo.registerRawUpdateFeatureListener(_)
+      1 * scheduler.scheduleAtFixedRate(_, 300, 300, TimeUnit.SECONDS)
+      s.connected
+  }
+
+  def "attach: without a sha key nothing is loaded, and unreadable features are ignored"() {
+    given:
+      redis.values[dataKey] = data
+      if (sha) redis.values[shaKey] = sha
+    when:
+      store()
+    then:
+      0 * repo.updateFeatures(*_)
+      1 * repo.registerRawUpdateFeatureListener(_)
+    where:
+      data                  | sha
+      '[{"id":"x"}]'        | null
+      'kwong pastry'        | 'abc'
+  }
+
+  def "redis-refuses: a server-evaluated key is never attached, its features belong to one context"() {
+    given:
+      config.isServerEvaluation() >> true
+      inRedis([feature(lingId, "ling", 2)])
+    when:
+      def s = store()
+    then:
+      !s.connected
+      0 * repo.updateFeatures(*_)
+      0 * repo.registerRawUpdateFeatureListener(_)
+      0 * scheduler._
+    when:
+      s.close()
+    then:
+      noExceptionThrown()
+  }
+
+  def "redis-refuses: without an API key it is never attached, as nothing names whose features they are"() {
+    given:
+      apiKeys = []
+      inRedis([feature(lingId, "ling", 2)])
+    when:
+      def s = store()
+    then:
+      !s.connected
+      0 * repo.updateFeatures(*_)
+      0 * repo.registerRawUpdateFeatureListener(_)
+      0 * scheduler._
+  }
+
+  def "own-source-ignored: updates from the store's own source are not written back"() {
+    given:
+      def s = store()
+    when:
+      s.updateFeatures([feature(lingId, "ling", 1)], "redis-store")
+      s.updateFeature(feature(lingId, "ling", 1), "redis-store")
+      s.deleteFeature(feature(lingId, "ling", 1), "redis-store")
+    then:
+      redis.writes == 0
+  }
+
+  def "a full set is written with its SHA when Redis holds nothing"() {
+    given:
+      def s = store()
+      def features = [feature(lingId, "ling", 1), feature(ormId, "orm", 4, "always wonder")]
+    when:
+      s.updateFeatures(features, "featurehub-edge")
+    then:
+      storedVersions() == [ling: 1L, orm: 4L]
+      redis.values[shaKey] == FeatureSetSha.sha(features)
+      stored().find { it.key == "orm" }.value == "always wonder"
+  }
+
+  def "an empty string is a value: it is written to Redis, and read back from it"() {
+    given:
+      def s = store()
+    when: "FeatureHub sends a string feature set to the empty string"
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 4, "")], "featurehub-edge")
+    then:
+      redis.values[dataKey].contains('"value":""')
+      stored().find { it.key == "orm" }.value == ""
+    when: "another process wrote one"
+      redis.values[dataKey] = '[{"id":"' + pastryId + '","key":"kwong-pastry","version":7,"type":"STRING","l":false,"value":""}]'
+      redis.values[shaKey] = "fwend"
+      store()
+    then:
+      1 * repo.updateFeatures({ it*.key == ["kwong-pastry"] && it[0].value == "" }, "redis-store")
+  }
+
+  def "redis-merge: a write after another process wrote keeps the higher version of each feature"() {
+    given:
+      def s = store()
+      inRedis([feature(lingId, "ling", 5), feature(ormId, "orm", 1), feature(pastryId, "kwong-pastry", 2)])
+    when: "this process has an older ling, a newer orm, and no idea about kwong-pastry"
+      s.updateFeature(feature(lingId, "ling", 3), "featurehub-edge")
+      s.updateFeature(feature(ormId, "orm", 2), "featurehub-edge")
+    then:
+      storedVersions() == [ling: 5L, orm: 2L, "kwong-pastry": 2L]
+  }
+
+  def "nothing is written when nothing changes, ours being the same or all older"() {
+    given:
+      def s = store()
+      inRedis([feature(lingId, "ling", 5)])
+    when:
+      s.updateFeature(feature(lingId, "ling", 5), "featurehub-edge")
+      s.updateFeature(feature(lingId, "ling", 4), "featurehub-edge")
+    then:
+      redis.writes == 0
+  }
+
+  def "redis-removals: a full set removes a feature this process last saw that it leaves out, though no version changed"() {
+    given: "this process loaded ling and orm"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1)])
+      def s = store()
+    when: "FeatureHub's full set no longer has orm"
+      s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+    then:
+      storedVersions() == [ling: 1L]
+  }
+
+  def "redis-removals: a full set keeps a feature another process added since this one last read"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      def s = store()
+    and: "another process adds kwong-pastry"
+      inRedis([feature(lingId, "ling", 1), feature(pastryId, "kwong-pastry", 1)])
+    when:
+      s.updateFeatures([feature(lingId, "ling", 2)], "featurehub-edge")
+    then:
+      storedVersions() == [ling: 2L, "kwong-pastry": 1L]
+  }
+
+  def "redis-removals: a deletion removes the feature by id even if another process wrote first"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      def s = store()
+      inRedis([feature(lingId, "ling", 3), feature(ormId, "orm", 1)])
+    when:
+      s.deleteFeature(feature(lingId, "ling", 4), "featurehub-edge")
+    then:
+      storedVersions() == [orm: 1L]
+  }
+
+  def "redis-removals: a deletion leaves a feature made again with the same key, as it has a new id"() {
+    given:
+      def s = store()
+      def again = UUID.fromString("00000000-0000-4000-8000-0000000000ff")
+      inRedis([feature(again, "ling", 1)])
+    when:
+      s.deleteFeature(feature(lingId, "ling", 1), "featurehub-edge")
+    then:
+      storedVersions() == [ling: 1L]
+      redis.writes == 0
+  }
+
+  def "a deletion without an id removes the stored feature by key"() {
+    given:
+      def s = store()
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1)])
+    when:
+      s.deleteFeature(new FeatureState().key("ling"), "featurehub-edge")
+    then:
+      storedVersions() == [orm: 1L]
+  }
+
+  def "a deletion with an id removes a stored feature that has no id, by key"() {
+    given:
+      def s = store()
+      inRedis([new FeatureState().key("ling").version(1).type(FeatureValueType.BOOLEAN).value(true).l(false), feature(ormId, "orm", 1)])
+    when:
+      s.deleteFeature(feature(lingId, "ling", 2), "featurehub-edge")
+    then:
+      storedVersions() == [orm: 1L]
+  }
+
+  def "a deletion of a feature Redis doesn't have writes nothing"() {
+    given:
+      def s = store()
+      inRedis([feature(ormId, "orm", 1)])
+    when:
+      s.deleteFeature(feature(lingId, "ling", 1), "featurehub-edge")
+    then:
+      redis.writes == 0
+  }
+
+  def "a write another process interrupts is tried again, merging what that process wrote"() {
+    given:
+      def s = store()
+      inRedis([feature(ormId, "orm", 6)])
+      def interruptions = 2
+      redis.otherProcess = {
+        if (interruptions-- > 0) {
+          inRedis([feature(ormId, "orm", 7)])
+          return true
+        }
+        false
+      }
+    when:
+      s.updateFeature(feature(lingId, "ling", 1), "featurehub-edge")
+    then:
+      storedVersions() == [orm: 7L, ling: 1L]
+  }
+
+  def "after retryUpdateCount interrupted writes it gives up"() {
+    given:
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(3).build())
+      inRedis([feature(ormId, "orm", 6)])
+      def attempts = 0
+      redis.otherProcess = { attempts++; true }
+    when:
+      s.updateFeature(feature(lingId, "ling", 1), "featurehub-edge")
+    then:
+      attempts == 3
+      redis.writes == 0
+  }
+
+  def "refresh: when another process has written, its features are loaded"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      def s = store()
+      inRedis([feature(lingId, "ling", 2), feature(ormId, "orm", 1)])
+    when:
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ it*.key == ["ling", "orm"] }, "redis-store")
+  }
+
+  def "refresh: nothing is loaded when the sha is unchanged, including after our own write, or not set"() {
+    given:
+      def s = store()
+      s.updateFeature(feature(lingId, "ling", 1), "featurehub-edge")
+    when:
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+    when:
+      redis.values.clear()
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+  }
+
+  def "a Redis that fails is logged, never thrown at the repository"() {
+    given:
+      def broken = Mock(RedisStoreAdapter)
+      broken.get(_) >> { throw new RuntimeException("connection refused") }
+      broken.watchedUpdate(*_) >> { throw new RuntimeException("connection refused") }
+      def s = new RedisSessionStore(broken, config, RedisSessionStoreOptions.builder().backoffTimeoutMs(0).build()) {
+        @Override
+        ScheduledExecutorService buildScheduler() { return scheduler }
+      }
+    when:
+      s.updateFeature(feature(lingId, "ling", 1), "featurehub-edge")
+      s.refreshIfChanged()
+    then:
+      noExceptionThrown()
+  }
+
+  def "close shuts down the refresh"() {
+    given:
+      def s = store()
+    when:
+      s.close()
+    then:
+      1 * scheduler.shutdownNow()
+  }
+
+  // --- feature-store.yaml 1.3.0 ---
+
+  /** the store as the repository sees it: registered as a raw listener */
+  private RedisSessionStore registered
+
+  private void captureListener() {
+    repo.registerRawUpdateFeatureListener(_) >> { args -> registered = args[0]; repo }
+  }
+
+  /** runs on its own thread, as the repository tells its listeners, and waits until it is blocked on the store */
+  private Thread fromFeatureHub(Closure update) {
+    def t = Thread.start(update)
+    def until = System.currentTimeMillis() + 5000
+    while (t.alive && t.state != Thread.State.BLOCKED && System.currentTimeMillis() < until) {
+      Thread.sleep(5)
+    }
+    return t
+  }
+
+  def "redis-follows-first: a full set FeatureHub sends while the store reads Redis is written, and the stored features don't replace it"() {
+    given: "Redis has an older set"
+      inRedis([feature(lingId, "ling", 1), feature(pastryId, "kwong-pastry", 1)])
+      captureListener()
+      Thread featureHub = null
+      redis.onGet = { String key ->
+        if (key == shaKey && featureHub == null) {
+          featureHub = fromFeatureHub {
+            registered?.updateFeatures([feature(lingId, "ling", 2), feature(ormId, "orm", 1)], "featurehub-edge")
+          }
+        }
+      }
+    when:
+      store()
+      featureHub.join(5000)
+    then: "the stored features were not given to the repository"
+      0 * repo.updateFeatures(_, "redis-store")
+    and: "FeatureHub's set was written, without what it leaves out"
+      storedVersions() == [ling: 2L, orm: 1L]
+  }
+
+  def "redis-no-lone-feature: with Redis empty a single update is written only as part of a full set"() {
+    given:
+      def s = store()
+    when: "no full set has been seen"
+      s.updateFeature(feature(lingId, "ling", 1), "featurehub-edge")
+    then:
+      redis.writes == 0
+      redis.values.isEmpty()
+    when: "a full set is seen, then Redis loses everything"
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+      redis.values.clear()
+      s.updateFeature(feature(lingId, "ling", 2), "featurehub-edge")
+    then: "the whole set is written with the update"
+      storedVersions() == [ling: 2L, orm: 1L]
+  }
+
+  def "redis-undelivered: a newer feature another process wrote, merged into this process's write, reaches the repository at the next refresh, once"() {
+    given:
+      def s = store()
+      s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+    and: "another process adds kwong-pastry"
+      inRedis([feature(lingId, "ling", 1), feature(pastryId, "kwong-pastry", 1)])
+    when: "this process writes an update, merging in kwong-pastry"
+      s.updateFeature(feature(lingId, "ling", 2), "featurehub-edge")
+      s.refreshIfChanged()
+      s.refreshIfChanged()
+    then:
+      storedVersions() == [ling: 2L, "kwong-pastry": 1L]
+      1 * repo.updateFeatures({ it*.key.toSet() == ["ling", "kwong-pastry"].toSet() }, "redis-store")
+  }
+
+  def "redis-refresh-keeps-newer and redis-refresh-records-stored: a refresh with FeatureHub's full set waiting doesn't load, and the set still removes what it leaves out"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      captureListener()
+      def s = store()
+    and: "another process adds kwong-pastry, and FeatureHub sends a set without it while the refresh reads Redis"
+      inRedis([feature(lingId, "ling", 1), feature(pastryId, "kwong-pastry", 1)])
+      Thread featureHub = null
+      redis.onGet = { String key ->
+        if (key == dataKey && featureHub == null) {
+          featureHub = fromFeatureHub { registered.updateFeatures([feature(lingId, "ling", 2)], "featurehub-edge") }
+        }
+      }
+    when:
+      s.refreshIfChanged()
+      featureHub.join(5000)
+    then: "the refresh did not take FeatureHub's ling:2 from the repository"
+      0 * repo.updateFeatures(_, "redis-store")
+    and: "the set, written, removed kwong-pastry"
+      storedVersions() == [ling: 2L]
+  }
+
+  def "redis-refresh-keeps-newer: a write that fails is tried again, and one given up is kept in what a refresh loads"() {
+    given:
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(3).build())
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    when: "Redis fails once"
+      def failures = 1
+      redis.otherProcess = { if (failures-- > 0) throw new RuntimeException("connection reset"); false }
+      s.updateFeature(feature(lingId, "ling", 2), "featurehub-edge")
+    then: "it is tried again"
+      storedVersions() == [ling: 2L, orm: 1L]
+    when: "an update can't be written at all, then another process adds kwong-pastry"
+      redis.otherProcess = { true }
+      s.updateFeature(feature(ormId, "orm", 2), "featurehub-edge")
+      redis.otherProcess = { false }
+      inRedis([feature(lingId, "ling", 2), feature(ormId, "orm", 1), feature(pastryId, "kwong-pastry", 1)])
+      s.refreshIfChanged()
+    then: "the refresh keeps orm:2, which could not be written"
+      1 * repo.updateFeatures({ it.collectEntries { f -> [(f.key): f.version] } == [ling: 2L, orm: 2L, "kwong-pastry": 1L] }, "redis-store")
+  }
+
+  def "redis-featurehub-only: features another store supplied are not written to Redis"() {
+    given:
+      def s = store()
+      inRedis([feature(ormId, "orm", 1)])
+    when:
+      s.updateFeatures([feature(lingId, "ling", 0)], "local-yaml-store")
+      s.updateFeature(feature(lingId, "ling", 0), "local-yaml-store")
+      s.deleteFeature(feature(ormId, "orm", 1), "local-session-store")
+    then:
+      redis.writes == 0
+  }
+
+  def "a sha whose features have gone doesn't count as nothing to write"() {
+    given: "Redis has lost the features but kept their sha"
+      redis.values[shaKey] = FeatureSetSha.sha([feature(lingId, "ling", 1)])
+      def s = store()
+    when:
+      s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+    then:
+      storedVersions() == [ling: 1L]
+  }
+
+  def "refresh: a change whose features couldn't be read is read again at the next refresh"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      def s = store()
+      inRedis([feature(lingId, "ling", 2)])
+      def failures = 1
+      redis.onGet = { String key -> if (key == dataKey && failures-- > 0) throw new RuntimeException("timed out") }
+    when:
+      s.refreshIfChanged()
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ it[0].version == 2L }, "redis-store")
+  }
+
+  private Map<String, Long> versions(List<FeatureState> features) {
+    features.collectEntries { [(it.key): it.version] }
+  }
+
+  def "redis-single-update-first: a single update that arrives while the store reads Redis doesn't leave the repository waiting for the stored set"() {
+    given:
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1)])
+      captureListener()
+      Thread featureHub = null
+      redis.onGet = { String key ->
+        if (key == shaKey && featureHub == null) {
+          featureHub = fromFeatureHub { registered.updateFeature(feature(pastryId, "kwong-pastry", 1), "featurehub-edge") }
+        }
+      }
+    when:
+      store()
+      featureHub.join(5000)
+    then: "once the update is written the repository is given the stored set with it, without waiting for refreshInterval"
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L, orm: 1L, "kwong-pastry": 1L] }, "redis-store")
+      storedVersions() == [ling: 1L, orm: 1L, "kwong-pastry": 1L]
+  }
+
+  def "redis-removal-given-up: a deletion whose write was given up isn't brought back by a refresh, and the next write removes it"() {
+    given:
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    and: "FeatureHub deletes orm, but Redis can't be written"
+      redis.otherProcess = { true }
+      s.deleteFeature(feature(ormId, "orm", 1), "featurehub-edge")
+      redis.otherProcess = { false }
+    when: "another process writes a set that still has orm"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1), feature(pastryId, "kwong-pastry", 1)])
+      def writes = redis.writes
+      s.refreshIfChanged()
+    then: "the refresh doesn't bring orm back, and writes nothing"
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L, "kwong-pastry": 1L] }, "redis-store")
+      redis.writes == writes
+    when: "the next update is written"
+      s.updateFeature(feature(lingId, "ling", 2), "featurehub-edge")
+    then: "orm is removed"
+      storedVersions() == [ling: 2L, "kwong-pastry": 1L]
+  }
+
+  def "redis-removal-given-up: a full set's removal that was given up is kept unless another process stored a newer copy"() {
+    given:
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1), feature(pastryId, "kwong-pastry", 1)])
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+    and: "FeatureHub's set leaves out orm and kwong-pastry, but Redis can't be written"
+      redis.otherProcess = { true }
+      s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+      redis.otherProcess = { false }
+    when: "another process stores a newer orm"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 2), feature(pastryId, "kwong-pastry", 1)])
+      s.refreshIfChanged()
+    then: "the newer orm has been made again and is kept; kwong-pastry is not"
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L, orm: 2L] }, "redis-store")
+  }
+
+  def "redis-removal-given-up: a feature FeatureHub sends again is no longer removed"() {
+    given:
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+      redis.otherProcess = { true }
+      s.deleteFeature(feature(ormId, "orm", 1), "featurehub-edge")
+    when: "FeatureHub sends orm again, and Redis can't be written either time"
+      s.updateFeature(feature(ormId, "orm", 1), "featurehub-edge")
+      redis.otherProcess = { false }
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1), feature(pastryId, "kwong-pastry", 1)])
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L, orm: 1L, "kwong-pastry": 1L] }, "redis-store")
+  }
+
+  def "redis-removal-given-up: a feature a given-up full set left out stays out at the version FeatureHub last sent"() {
+    given: "this process loaded ling and orm"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1)])
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+    and: "FeatureHub sends orm v3, then a full set without orm, and neither can be written"
+      redis.otherProcess = { true }
+      s.updateFeature(feature(ormId, "orm", 3), "featurehub-edge")
+      s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+      redis.otherProcess = { false }
+    when: "another process writes orm v3"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 3)])
+      s.refreshIfChanged()
+    then: "the refresh doesn't bring orm back"
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L] }, "redis-store")
+  }
+
+  def "redis-removal-given-up: a #what given up after reading a newer stored copy remembers that version"() {
+    given: "this process knows orm v1, and another process has stored orm v2"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1)])
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 2)])
+    and: "FeatureHub removes orm, and every attempt loses the race"
+      redis.otherProcess = { true }
+      if (what == "deletion") {
+        s.deleteFeature(feature(ormId, "orm", 1), "featurehub-edge")
+      } else {
+        s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+      }
+      redis.otherProcess = { false }
+    when: "another process writes a set that still has orm v2"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 2), feature(pastryId, "kwong-pastry", 1)])
+      s.refreshIfChanged()
+    then: "the refresh doesn't bring orm back"
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L, "kwong-pastry": 1L] }, "redis-store")
+    where:
+      what << ["deletion", "full set"]
+  }
+
+  // --- feature-store.yaml 1.4.0 read_only ---
+
+  private RedisSessionStore readOnlyStore(RedisSessionStoreOptions opts = RedisSessionStoreOptions.defaults()) {
+    config.isReadOnly() >> true
+    return store(opts)
+  }
+
+  def "read-only-loads: the stored features are loaded, and it says it has attached"() {
+    given:
+      inRedis([feature(lingId, "ling", 2), feature(ormId, "orm", 1)])
+    when:
+      def s = readOnlyStore()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L] }, true, "redis-store")
+      1 * config.sharedStoreAttached(_)
+      s.connected
+  }
+
+  def "read-only-refreshes: every 5 seconds unless an interval is given, which may be the 300 seconds a store otherwise has"() {
+    when:
+      readOnlyStore(opts)
+    then:
+      1 * scheduler.scheduleAtFixedRate(_, seconds, seconds, TimeUnit.SECONDS)
+    where:
+      opts                                                               | seconds
+      RedisSessionStoreOptions.defaults()                                | 5
+      RedisSessionStoreOptions.builder().refreshTimeoutSeconds(1).build()   | 1
+      RedisSessionStoreOptions.builder().refreshTimeoutSeconds(300).build() | 300
+  }
+
+  def "a store that is not read-only still refreshes every 300 seconds by default"() {
+    when:
+      store(RedisSessionStoreOptions.defaults())
+    then:
       1 * scheduler.scheduleAtFixedRate(_, 300, 300, TimeUnit.SECONDS)
   }
 
-  def "constructor loads features from Redis on startup"() {
-    given:
-      def id1 = UUID.randomUUID()
-      def fs = feature('flag1', id1, 1L)
-      def json = '[{"id":"' + id1 + '"}]'
-      adapter.get(dataKey) >> json
-      mapper.readFeatureStates(json) >> [fs]
+  def "read-only-refuses: a refresh interval of 0 or less is a validation error"() {
     when:
-      buildStore()
+      readOnlyStore(RedisSessionStoreOptions.builder().refreshTimeoutSeconds(seconds).build())
     then:
-      1 * repo.execute {Runnable cmd ->  // 2 for listeners
-        cmd.run()
+      thrown(io.featurehub.client.FeatureHubValidationException)
+      0 * scheduler._
+    where:
+      seconds << [0, -5]
+  }
+
+  def "read-only-refreshes: features another process adds, changes and removes arrive, and an unchanged store notifies nothing"() {
+    given:
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1)])
+      def s = readOnlyStore()
+    when: "added and changed"
+      inRedis([feature(lingId, "ling", 2), feature(ormId, "orm", 1), feature(pastryId, "kwong-pastry", 1, "mango")])
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L, "kwong-pastry": 1L] }, true, "redis-store")
+    when: "unchanged"
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+    when: "removed"
+      inRedis([feature(lingId, "ling", 2)])
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L] }, true, "redis-store")
+  }
+
+  def "read-only: the features and their sha are read together, so a write meanwhile is not read twice"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      def s = readOnlyStore()
+      inRedis([feature(lingId, "ling", 2)])
+      redis.onReadTogether = { inRedis([feature(lingId, "ling", 3)]); redis.onReadTogether = {} }
+    when:
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 3L] }, true, "redis-store")
+    when:
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+  }
+
+  def "read-only-never-writes: updates the application gives the repository are never written, an empty store included"() {
+    given:
+      if (stored) inRedis([feature(lingId, "ling", 1)])
+      def s = readOnlyStore()
+    when:
+      s.updateFeatures([feature(lingId, "ling", 4), feature(ormId, "orm", 1)], "featurehub-edge")
+      s.updateFeature(feature(pastryId, "kwong-pastry", 1, "mango"), "featurehub-edge")
+      s.deleteFeature(feature(lingId, "ling", 4), "featurehub-edge")
+      s.refreshIfChanged()
+    then:
+      redis.commands.every { it in ['GET', 'MGET'] }
+      redis.writes == 0
+      stored ? storedVersions() == [ling: 1L] : redis.values.isEmpty()
+    where:
+      stored << [true, false]
+  }
+
+  def "read-only-late: an empty store, or one out of reach, loads nothing, and the features arrive once they can be read"() {
+    given:
+      def down = true
+      redis.onGet = { key -> if (unreachable && down) throw new RuntimeException("connection refused") }
+    when:
+      def s = readOnlyStore()
+    then:
+      noExceptionThrown()
+      s.connected
+      0 * repo.updateFeatures(*_)
+    when:
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+    when:
+      down = false
+      inRedis([])
+      s.refreshIfChanged()
+    then: "a stored [] counts"
+      1 * repo.updateFeatures([], true, "redis-store")
+    when:
+      inRedis([feature(lingId, "ling", 1)])
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 1L] }, true, "redis-store")
+    where:
+      unreachable << [false, true]
+  }
+
+  def "read-only-keeps: a store that fails, is emptied or holds something unreadable changes nothing, and later changes still arrive"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      def s = readOnlyStore()
+      def failing = false
+      redis.onGet = { key -> if (failing) throw new RuntimeException("connection reset") }
+    when: "failing"
+      failing = true
+      s.refreshIfChanged()
+    then:
+      noExceptionThrown()
+      0 * repo._
+    when: "emptied"
+      failing = false
+      redis.values.clear()
+      s.refreshIfChanged()
+    then:
+      0 * repo._
+    when: "a sha without its features"
+      redis.values[shaKey] = 'tofu'
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+    when: "unreadable"
+      redis.values[dataKey] = 'kwong pastry'
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+    when: "a JSON null, which is not an empty set"
+      redis.values[dataKey] = 'null'
+      s.refreshIfChanged()
+    then:
+      0 * repo.updateFeatures(*_)
+    when: "the same sha, now with its features: read again, not passed over"
+      redis.values[dataKey] = mapper.writeValueAsString([feature(lingId, "ling", 2)])
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L] }, true, "redis-store")
+    when: "a later change"
+      inRedis([feature(lingId, "ling", 3)])
+      s.refreshIfChanged()
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 3L] }, true, "redis-store")
+  }
+
+  def "read-only-last: another store's full set is followed by the features last read, again, from memory, even with Redis out of reach"() {
+    given:
+      captureListener()
+      inRedis([feature(lingId, "ling", 2), feature(ormId, "orm", 1)])
+      def s = readOnlyStore()
+      def down = false
+      redis.onGet = { key -> if (down) throw new RuntimeException("connection refused") }
+      def commands = redis.commands.size()
+    when:
+      down = unreachable
+      registered.updateFeatures([feature(pastryId, "kwong-pastry", 0, "mango")], source)
+    then:
+      1 * repo.updateFeatures({ versions(it) == [ling: 2L, orm: 1L] }, true, "redis-store")
+      redis.commands.size() == commands
+      redis.writes == 0
+    where:
+      source              | unreachable
+      "local-yaml-store"  | false
+      "local-yaml-store"  | true
+      "snapshot-store"    | false
+  }
+
+  def "read-only-last: its own notifications, the application's and FeatureHub's, single updates and deletions bring nothing again"() {
+    given:
+      captureListener()
+      inRedis([feature(lingId, "ling", 2)])
+      readOnlyStore()
+    when:
+      registered.updateFeatures([feature(lingId, "ling", 2)], "redis-store")
+      registered.updateFeatures([feature(ormId, "orm", 1)], "featurehub-edge")
+      registered.updateFeature(feature(ormId, "orm", 1), "local-yaml-store")
+      registered.deleteFeature(feature(lingId, "ling", 2), "local-yaml-store")
+    then:
+      0 * repo.updateFeatures(*_)
+      redis.writes == 0
+  }
+
+  def "read-only-last: before it has read anything, another store's full set brings nothing"() {
+    given:
+      captureListener()
+      def s = readOnlyStore()
+    when:
+      registered.updateFeatures([feature(pastryId, "kwong-pastry", 0, "mango")], "local-yaml-store")
+    then:
+      0 * repo.updateFeatures(*_)
+  }
+
+  def "a write Redis keeps refusing is retried on the store's own thread, so the repository's thread is not held meanwhile"() {
+    given:
+      inRedis([feature(lingId, "ling", 1)])
+      def attempts = 0
+      redis.otherProcess = { attempts++; throw new RuntimeException("connection refused") }
+      def s = new RedisSessionStore(redis, config,
+        RedisSessionStoreOptions.builder().backoffTimeoutMs(100).retryUpdateCount(5).build()) {
+        @Override
+        ScheduledExecutorService buildScheduler() { return scheduler }
       }
-      1 * repo.updateFeatures([fs], RedisSessionStore.SOURCE)
-      1 * repo.registerRawUpdateFeatureListener(_)
+    when:
+      def start = System.currentTimeMillis()
+      s.updateFeature(feature(lingId, "ling", 2), "featurehub-edge")
+      def took = System.currentTimeMillis() - start
+    then: "it returns at once, and the retries still happen"
+      took < 100
+      def until = System.currentTimeMillis() + 5000
+      while (attempts < 5 && System.currentTimeMillis() < until) Thread.sleep(20)
+      attempts == 5
+    cleanup:
+      s?.close()
   }
 
-  def "constructor fails when getInternalRepository returns null"() {
+  def "redis-refuses: several API keys are never attached, as one environment's key would be given several environments' features"() {
     given:
-      // Use a local config mock so we don't conflict with setup()'s stub
-      def localConfig = Mock(FeatureHubConfig)
-      localConfig.getEnvironmentId() >> envId
-      localConfig.getInternalRepository() >> null
+      apiKeys = ['default/a1b2c3d4-0000-4000-8000-000000000001/ling*orm', 'default/b1b2c3d4-0000-4000-8000-000000000002/orm*korn']
+      inRedis([feature(lingId, "ling", 2)])
     when:
-      new RedisSessionStore(adapter, localConfig, RedisSessionStoreOptions.defaults()) {
-        @Override ScheduledExecutorService buildScheduler() { return scheduler }
-      }
+      def s = store()
     then:
-      thrown(RuntimeException)
+      !s.connected
+      0 * repo.updateFeatures(*_)
+      0 * repo.registerRawUpdateFeatureListener(_)
+      0 * scheduler._
   }
 
-  def "constructor schedules refresh with the configured interval"() {
-    given:
-      def opts = RedisSessionStoreOptions.builder().refreshTimeoutSeconds(60).build()
+  def "a refresh interval of 0 or less is a validation error whatever the mode"() {
     when:
-      buildStore(opts)
+      store(RedisSessionStoreOptions.builder().refreshTimeoutSeconds(seconds).build())
     then:
-      1 * repo.registerRawUpdateFeatureListener(_)
-      1 * scheduler.scheduleAtFixedRate(_, 60, 60, TimeUnit.SECONDS)
+      thrown(io.featurehub.client.FeatureHubValidationException)
+      0 * repo.registerRawUpdateFeatureListener(_)
+      0 * scheduler._
+    where:
+      seconds << [0, -5]
   }
 
-  // --- updateFeatures (batch) ---
-
-  def "updateFeatures ignores updates from redis-store source"() {
+  def "redis_store.attach.on_error: what FeatureHub sent while Redis was out of reach at the start is written once Redis can be read"() {
     given:
-      def store = buildStore()
+      captureListener()
+      def down = true
+      redis.onGet = { key -> if (down) throw new RuntimeException("connection refused") }
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
     when:
-      store.updateFeatures([feature('f', UUID.randomUUID(), 1L)], RedisSessionStore.SOURCE)
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
     then:
-      0 * adapter.watchedUpdate(_, _, _)
+      redis.writes == 0
+    when: "Redis is back, and the next refresh reaches it"
+      down = false
+      s.refreshIfChanged()
+    then:
+      storedVersions() == [ling: 1L, orm: 1L]
+    when: "it is written once"
+      s.refreshIfChanged()
+    then:
+      redis.writes == 1
   }
 
-  def "updateFeatures stores new features to Redis"() {
+  def "a write given up once Redis has been read is not written by a refresh, only by the next update"() {
     given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def incoming = feature('flag1', id1, 2L)
-      mapper.readFeatureStates(null) >> []
-      mapper.writeValueAsString(_) >> '[]'
+      captureListener()
+      inRedis([feature(lingId, "ling", 1)])
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      def down = true
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
     when:
-      store.updateFeatures([incoming], 'edge')
+      registered.updateFeatures([feature(lingId, "ling", 2)], "featurehub-edge")
+      down = false
+      s.refreshIfChanged()
     then:
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        fn.apply([null, null] as String[])
-        return true
-      }
-      _ * adapter.get(shaKey) >> 'newsha'
-  }
-
-  def "updateFeatures prefers higher version over existing feature in Redis"() {
-    given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def existing = feature('flag1', id1, 1L)
-      def incoming = feature('flag1', id1, 3L)
-      def existingJson = '[{"id":"' + id1 + '"}]'
-      mapper.readFeatureStates(existingJson) >> [existing]
-      mapper.writeValueAsString(_) >> '[]'
-    when:
-      store.updateFeatures([incoming], 'edge')
-    then:
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        String[] result = fn.apply([existingJson, 'oldsha'] as String[])
-        assert result != null
-        return true
-      }
-      _ * adapter.get(shaKey) >> 'newsha'
-  }
-
-  def "updateFeatures aborts without retry when no incoming feature is newer"() {
-    given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def existing = feature('flag1', id1, 5L)
-      def incoming = feature('flag1', id1, 2L)   // lower version
-      def existingJson = '[{"id":"' + id1 + '"}]'
-      mapper.readFeatureStates(existingJson) >> [existing]
-    when:
-      store.updateFeatures([incoming], 'edge')
-    then:
-      // Exactly 1 call — no retry because the merger signalled "nothing to write"
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        String[] result = fn.apply([existingJson, 'sha'] as String[])
-        assert result == null
-        return false
-      }
-  }
-
-  // --- updateFeature (single) ---
-
-  def "updateFeature ignores updates from redis-store source"() {
-    given:
-      def store = buildStore()
-    when:
-      store.updateFeature(feature('f', UUID.randomUUID(), 1L), RedisSessionStore.SOURCE)
-    then:
-      0 * adapter.watchedUpdate(_, _, _)
-  }
-
-  def "updateFeature adds new feature when not already in Redis"() {
-    given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def incoming = feature('flag1', id1, 1L)
-      mapper.readFeatureStates(_) >> []
-      mapper.writeValueAsString(_) >> '[]'
-    when:
-      store.updateFeature(incoming, 'edge')
-    then:
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        String[] result = fn.apply([null, null] as String[])
-        assert result != null
-        return true
-      }
-      _ * adapter.get(shaKey) >> 'newsha'
-  }
-
-  def "updateFeature replaces existing feature when incoming version is higher"() {
-    given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def existing = feature('flag1', id1, 1L)
-      def incoming = feature('flag1', id1, 2L)
-      def existingJson = '[{"id":"' + id1 + '"}]'
-      mapper.readFeatureStates(existingJson) >> [existing]
-      mapper.writeValueAsString(_) >> '[]'
-    when:
-      store.updateFeature(incoming, 'edge')
-    then:
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        String[] result = fn.apply([existingJson, 'sha'] as String[])
-        assert result != null
-        return true
-      }
-      _ * adapter.get(shaKey) >> 'newsha'
-  }
-
-  def "updateFeature aborts without retry when incoming version is not higher"() {
-    given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def existing = feature('flag1', id1, 3L)
-      def incoming = feature('flag1', id1, 1L)
-      def existingJson = '[{"id":"' + id1 + '"}]'
-      mapper.readFeatureStates(existingJson) >> [existing]
-    when:
-      store.updateFeature(incoming, 'edge')
-    then:
-      // Exactly 1 call — merger aborts, no retry
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        String[] result = fn.apply([existingJson, 'sha'] as String[])
-        assert result == null
-        return false
-      }
-  }
-
-  // --- deleteFeature ---
-
-  def "deleteFeature ignores updates from redis-store source"() {
-    given:
-      def store = buildStore()
-    when:
-      store.deleteFeature(feature('f', UUID.randomUUID(), 1L), RedisSessionStore.SOURCE)
-    then:
-      0 * adapter.watchedUpdate(_, _, _)
-  }
-
-  def "deleteFeature removes feature by id"() {
-    given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def existing = feature('flag1', id1, 1L)
-      def toDelete = feature('flag1', id1, 1L)
-      def existingJson = '[{"id":"' + id1 + '"}]'
-      mapper.readFeatureStates(existingJson) >> [existing]
-      mapper.writeValueAsString([]) >> '[]'
-    when:
-      store.deleteFeature(toDelete, 'edge')
-    then:
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        String[] result = fn.apply([existingJson, 'sha'] as String[])
-        assert result != null
-        return true
-      }
-      _ * adapter.get(shaKey) >> 'newsha'
-  }
-
-  def "deleteFeature does nothing when feature id is not found"() {
-    given:
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def otherId = UUID.randomUUID()
-      def existing = feature('flag1', id1, 1L)
-      def toDelete = feature('other', otherId, 1L)
-      def existingJson = '[{"id":"' + id1 + '"}]'
-      mapper.readFeatureStates(existingJson) >> [existing]
-    when:
-      store.deleteFeature(toDelete, 'edge')
-    then:
-      // Merger aborts (not found) → no retry
-      1 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        String[] result = fn.apply([existingJson, 'sha'] as String[])
-        assert result == null
-        return false
-      }
-  }
-
-  // --- retry ---
-
-  def "storeWithRetry retries on WATCH contention and succeeds on third attempt"() {
-    given:
-      def opts = RedisSessionStoreOptions.builder().retryUpdateCount(3).backoffTimeoutMs(1).build()
-      def store = buildStore(opts)
-      mapper.readFeatureStates(_) >> []
-      mapper.writeValueAsString(_) >> '[]'
-    when:
-      store.updateFeature(feature('flag', UUID.randomUUID(), 1L), 'edge')
-    then:
-      // watchedUpdate is called 3 times; the function IS invoked on each call to simulate real WATCH behavior
-      3 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        fn.apply([null, null] as String[])  // function returns new values (not null)
-        return false  // but WATCH says "contention — try again"
-      } >> { String dk, String sk, Function fn ->
-        fn.apply([null, null] as String[])
-        return false
-      } >> { String dk, String sk, Function fn ->
-        fn.apply([null, null] as String[])
-        return true   // success on third attempt
-      }
-      _ * adapter.get(shaKey) >> 'newsha'
-  }
-
-  def "storeWithRetry gives up after retryUpdateCount exhausted"() {
-    given:
-      def opts = RedisSessionStoreOptions.builder().retryUpdateCount(3).backoffTimeoutMs(1).build()
-      def store = buildStore(opts)
-      mapper.readFeatureStates(_) >> []
-      mapper.writeValueAsString(_) >> '[]'
-    when:
-      store.updateFeature(feature('flag', UUID.randomUUID(), 1L), 'edge')
-    then:
-      3 * adapter.watchedUpdate(dataKey, shaKey, _) >> { String dk, String sk, Function fn ->
-        fn.apply([null, null] as String[])
-        return false
-      }
-  }
-
-  // --- periodic refresh ---
-
-  def "refreshIfChanged does nothing when SHA matches current"() {
-    given:
-      def id1 = UUID.randomUUID()
-      def fs = feature('f', id1, 1L)
-      def json = '[{"id":"' + id1 + '"}]'
-      // Prime the store so currentSha is set
-      repo.execute(_ as Runnable) >> { Runnable cmd -> cmd.run() }
-      adapter.get(dataKey) >> json
-      mapper.readFeatureStates(json) >> [fs]
-      def store = buildStore()
-      def sha = RedisSessionStore.computeSha([fs])
-      // Now refreshIfChanged will see the same SHA
-      adapter.get(shaKey) >> sha
-    when:
-      store.refreshIfChanged()
-    then:
-      0 * repo.updateFeatures(_, _)
-  }
-
-  def "refreshIfChanged reloads features when SHA differs from current"() {
-    given:
-      // Build store with empty Redis (no features loaded)
-      def store = buildStore()
-      def id1 = UUID.randomUUID()
-      def fs = feature('flag1', id1, 2L)
-      def json = '[{"id":"' + id1 + '"}]'
-      adapter.get(shaKey) >> 'differentsha'
-      adapter.get(dataKey) >> json
-      mapper.readFeatureStates(json) >> [fs]
-    when:
-      store.refreshIfChanged()
-    then:
-      1 * repo.updateFeatures([fs], RedisSessionStore.SOURCE)
-  }
-
-  def "refreshIfChanged does nothing when Redis SHA key is null"() {
-    given:
-      def store = buildStore()
-      adapter.get(shaKey) >> null
-    when:
-      store.refreshIfChanged()
-    then:
-      0 * repo.updateFeatures(_, _)
-  }
-
-  def "refreshIfChanged does nothing when data key is empty after SHA change"() {
-    given:
-      def store = buildStore()
-      adapter.get(shaKey) >> 'newsha'
-      // adapter.get(dataKey) still returns null (Spock default)
-    when:
-      store.refreshIfChanged()
-    then:
-      0 * repo.updateFeatures(_, _)
-  }
-
-  // --- close ---
-
-  def "close shuts down the scheduler"() {
-    given:
-      def store = buildStore()
-    when:
-      store.close()
-    then:
-      1 * scheduler.shutdownNow()
+      redis.writes == 0
   }
 }

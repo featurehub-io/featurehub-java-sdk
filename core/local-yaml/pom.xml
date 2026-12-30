@@ -64,6 +64,13 @@
       <scope>test</scope>
     </dependency>
 
+    <dependency>
+      <groupId>io.featurehub.sdk.common</groupId>
+      <artifactId>common-jacksonv2</artifactId>
+      <version>[2, 3]</version>
+      <scope>test</scope>
+    </dependency>
+
   </dependencies>
 
   <build>
