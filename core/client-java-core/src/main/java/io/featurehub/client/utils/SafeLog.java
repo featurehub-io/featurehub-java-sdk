@@ -21,17 +21,18 @@ public final class SafeLog {
   private static final Pattern KEY = Pattern.compile("[A-Za-z0-9_.-]+");
   private static final Pattern VERSION = Pattern.compile("-?[0-9]+");
   private static final Pattern PORT = Pattern.compile("[0-9]*");
-  private static final String FEATURES = "/features";
+  private static final String CANNOT_BE_READ = "(a URL that cannot be read)";
 
   private SafeLog() {
   }
 
   /**
-   * @return the URL's scheme, host and port, and its path up to /features (after which streaming and the updater have
-   * the API key): never its user and password, query or fragment. A port that is not a number is left out, as with no
-   * host name a password is read as the port (http://user:password/path). A path with an @ is left out, as a password
-   * with a slash in it ends up there, and a URL that is not valid, or not http or https, is not logged at all. A
-   * password that is only digits, with no host name, cannot be told from a port: a known limit
+   * @return the URL's scheme, host and port, and nothing else: never its user and password, path, query or fragment
+   * (featurehub-protocol.yaml featurehub_edge.request_url.in_logs, 1.28.4). A mistyped URL can put a password anywhere:
+   * in the port (http://user:password/path), or after the host (http://user:1/pass?word@host, where the SDK may already
+   * have taken the query off), and a path has the API key. A port that is not a number is left out, and a URL that is
+   * not valid, or not http or https, is not logged at all. A password that is only digits, with no host name, cannot
+   * be told from a port: a known limit
    */
   public static @NotNull String url(@Nullable String url) {
     if (url == null) {
@@ -39,11 +40,10 @@ public final class SafeLog {
     }
 
     final int schemeEnd = url.indexOf("://");
-
     final String scheme = schemeEnd <= 0 ? "" : url.substring(0, schemeEnd);
 
     if (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https")) {
-      return "(a URL that cannot be read)";
+      return CANNOT_BE_READ;
     }
 
     final int start = schemeEnd + 3;
@@ -52,16 +52,13 @@ public final class SafeLog {
     for (int i = start; i < url.length(); i++) {
       final char c = url.charAt(i);
 
-      if (c == '?' || c == '#') {
+      if (c == '/' || c == '?' || c == '#') {
         end = i;
         break;
       }
     }
 
-    final String rest = url.substring(start, end);
-    final int slash = rest.indexOf('/');
-    String authority = slash < 0 ? rest : rest.substring(0, slash);
-    String path = slash < 0 ? "" : rest.substring(slash);
+    String authority = url.substring(start, end);
 
     final int at = authority.lastIndexOf('@');
     if (at >= 0) {
@@ -73,22 +70,12 @@ public final class SafeLog {
       authority = authority.substring(0, colon);
     }
 
-    // a password with a slash in it ends up in the path (http://user:1/rest@host): then the path is left out
-    if (path.indexOf('@') >= 0) {
-      path = "";
-    }
-
-    final int features = path.indexOf(FEATURES + "/");
-    if (features >= 0) {
-      path = path.substring(0, features + FEATURES.length());
-    }
-
-    final String safe = scheme + "://" + authority + path;
+    final String safe = scheme + "://" + authority;
 
     try {
       new URI(safe);
     } catch (URISyntaxException e) {
-      return "(a URL that cannot be read)";
+      return CANNOT_BE_READ;
     }
 
     return safe;

@@ -191,27 +191,35 @@ class UrlsInLogsSpec extends Specification {
       recorder.leaks(SECRETS) == []
   }
 
-  def "the safe forms: a URL's scheme, host and path up to /features; an error's kind; a key or version only if valid"() {
+  def "the safe forms: a URL's scheme, host and port only; an error's kind; a key or version only if valid"() {
     expect:
-      SafeLog.url(LEAK) == 'http://edge.omu.co:8085/features'
+      SafeLog.url(LEAK) == 'http://edge.omu.co:8085'
       SafeLog.url(BASE) == 'http://edge.omu.co:8085'
-      SafeLog.url('https://isaan.example/api/features?userkey=ling#x') == 'https://isaan.example/api/features'
+      SafeLog.url('https://isaan.example/api/features?userkey=ling#x') == 'https://isaan.example'
       SafeLog.url('not a url ' + LEAK).contains('cannot be read')
       SafeLog.url(null) == '(no URL)'
       // a password with no host name is read as the port (protocol 1.28.2)
-      SafeLog.url('http://kwong:chago-secret/isaan/features/' + PASSWORD) == 'http://kwong/isaan/features'
-      SafeLog.url('http://kwong:/isaan') == 'http://kwong:/isaan'
-      SafeLog.url('http://[::1]:8085/isaan') == 'http://[::1]:8085/isaan'
-      SafeLog.url('http://[::1]/isaan') == 'http://[::1]/isaan'
+      SafeLog.url('http://kwong:chago-secret/isaan/features/' + PASSWORD) == 'http://kwong'
+      SafeLog.url('http://kwong:/isaan') == 'http://kwong:'
+      SafeLog.url('http://[::1]:8085/isaan') == 'http://[::1]:8085'
+      SafeLog.url('http://[::1]/isaan') == 'http://[::1]'
       SafeLog.url('kwong:chago-secret@kwong.example.com').contains('cannot be read')
-      // protocol 1.28.3: a path with an @ is left out, and a URL that is not valid, or not http or https, is not logged
+      // protocol 1.28.3: a URL that is not valid, or not http or https, is not logged (1.28.4: nor any path)
       SafeLog.url('http://kwong:1/chago-secret@kwong.example.com/features/' + PASSWORD) == 'http://kwong:1'
       ['kwong:chago-secret/isaan', 'kwong:chago-secret', 'http:/kwong:chago-secret@kwong.example.com',
        'http:kwong:chago-secret@kwong.example.com', 'ftp://kwong:chago-secret@kwong.example.com/isaan',
        'http://kwong:chago-secret@isaan host:1/isaan'].every { SafeLog.url(it).contains('cannot be read') }
-      SafeLog.url('HTTPS://isaan.example:443/api') == 'HTTPS://isaan.example:443/api'
+      SafeLog.url('HTTPS://isaan.example:443/api') == 'HTTPS://isaan.example:443'
+      // protocol 1.28.4: an @ (or %40) anywhere after the host, the query and fragment included
+      SafeLog.url('http://kwong:1/chago?secret@kwong.example.com') == 'http://kwong:1'
+      SafeLog.url('http://kwong:1/chago#secret@kwong.example.com') == 'http://kwong:1'
+      SafeLog.url('http://kwong:1/chago?secret%40kwong.example.com') == 'http://kwong:1'
+      SafeLog.url('http://kwong:1/chago/secret%40kwong.example.com') == 'http://kwong:1'
+      SafeLog.url('kwong://chago-secret/isaan').contains('cannot be read')
+      SafeLog.url('//chago-secret/isaan').contains('cannot be read')
+      SafeLog.url('https://isaan.example/api/features?userkey=ling') == 'https://isaan.example'
       // the known limit: a password that is only digits, with no host name, is a port
-      SafeLog.url('http://kwong:12345/isaan') == 'http://kwong:12345/isaan'
+      SafeLog.url('http://kwong:12345/isaan') == 'http://kwong:12345'
       SafeLog.error(new IOException(LEAK)) == 'java.io.IOException'
       SafeLog.error(new RuntimeException(LEAK, new IOException(LEAK))) == 'java.lang.RuntimeException (caused by java.io.IOException)'
       SafeLog.key('kwong_pastry-2.a') == 'kwong_pastry-2.a'

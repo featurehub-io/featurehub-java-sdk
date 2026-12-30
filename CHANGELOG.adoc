@@ -114,10 +114,10 @@ Changed behaviour:
   `OkHttpClient` or Jersey `Client`, or the Redis store's `JedisPool`) can log if you turn its logging on, and that
   what it logs, or a stack trace reaches through it, is the application's responsibility.
 - A URL with a password and no host name (`http://user:password/path`) had its password logged, as it is read as the
-  port. A port that is not a number is no longer logged. Nor is the path of a URL that has an `@` in its path
-  (`http://user:1/rest@host`, a password with a slash in it), nor any part of a URL that is not valid, or not http or
-  https. A password that is only digits, in a URL with no host name, is still logged as the port: it cannot be told
-  from one.
+  port, and with `http://user:1/pass?word@host` the start of a password with a slash in it was logged as the path.
+  The SDK now logs only a URL's scheme, host and port, leaves out a port that is not a number, and logs nothing of a
+  URL that is not valid, or not http or https. A password that is only digits, in a URL with no host name, is still
+  logged as the port: it cannot be told from one.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

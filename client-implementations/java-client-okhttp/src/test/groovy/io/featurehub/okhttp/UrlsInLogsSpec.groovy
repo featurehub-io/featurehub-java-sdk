@@ -40,6 +40,11 @@ class UrlsInLogsSpec extends Specification {
     'a password with a slash in it'       : "http://kwong:1/${PASSWORD}@kwong.example.com".toString(),
     'one slash after http:'               : "http:/kwong:${PASSWORD}@kwong.example.com".toString(),
     'no slashes after http:'              : "http:kwong:${PASSWORD}@kwong.example.com".toString(),
+    // protocol 1.28.4: the @ after a ? or #, and a password read as the host name
+    'a password with a slash and a ?'     : "http://kwong:1/${PASSWORD}?word@kwong.example.com".toString(),
+    'a password with a slash and a #'     : "http://kwong:1/${PASSWORD}#word@kwong.example.com".toString(),
+    'a password as the host name'         : "kwong://${PASSWORD}/isaan".toString(),
+    'no scheme, and a password as the host': "//${PASSWORD}/isaan".toString(),
   ]
 
   MockWebServer server = new MockWebServer()
