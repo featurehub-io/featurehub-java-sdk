@@ -21,11 +21,32 @@ public final class FeatureReceiver {
   @NotNull private final InternalFeatureRepository repository;
   @Nullable private final String contextHeader;
   private final long context;
+  // the connection it was taken for, -1 if not known
+  private final long connection;
 
   FeatureReceiver(@NotNull InternalFeatureRepository repository, @Nullable String contextHeader, long context) {
+    this(repository, contextHeader, context, -1);
+  }
+
+  FeatureReceiver(@NotNull InternalFeatureRepository repository, @Nullable String contextHeader, long context,
+                  long connection) {
     this.repository = repository;
     this.contextHeader = contextHeader;
     this.context = context;
+    this.connection = connection;
+  }
+
+  // what it reports is its connection's: one replaced while it is still being made is ignored
+  // (featurehub-protocol.yaml repository.connection_events.superseded)
+  private boolean apply(@NotNull Runnable report) {
+    if (connection >= 0 && repository instanceof ClientFeatureRepository) {
+      final boolean[] applied = new boolean[1];
+      ((ClientFeatureRepository) repository).reportFor(connection,
+        () -> applied[0] = repository.applyForContext(context, report));
+      return applied[0];
+    }
+
+    return repository.applyForContext(context, report);
   }
 
   /** @return the context's x-featurehub header this receiver is for, null for none */
@@ -40,17 +61,17 @@ public final class FeatureReceiver {
 
   /** A full set. @return false if it was ignored, as the context has changed */
   public boolean updateFeatures(@NotNull List<FeatureState> features, @NotNull String source) {
-    return repository.applyForContext(context, () -> repository.updateFeatures(features, source));
+    return apply(() -> repository.updateFeatures(features, source));
   }
 
   /** One feature. @return false if it was ignored, as the context has changed */
   public boolean updateFeature(@NotNull FeatureState feature, @NotNull String source) {
-    return repository.applyForContext(context, () -> repository.updateFeature(feature, source));
+    return apply(() -> repository.updateFeature(feature, source));
   }
 
   /** A deleted feature. @return false if it was ignored, as the context has changed */
   public boolean deleteFeature(@NotNull FeatureState feature, @NotNull String source) {
-    return repository.applyForContext(context, () -> repository.deleteFeature(feature, source));
+    return apply(() -> repository.deleteFeature(feature, source));
   }
 
   /**
@@ -59,11 +80,11 @@ public final class FeatureReceiver {
    * @return false if it was ignored, as the context has changed
    */
   public boolean notify(@NotNull SSEResultState state, @NotNull String source) {
-    return repository.applyForContext(context, () -> repository.notify(state, source));
+    return apply(() -> repository.notify(state, source));
   }
 
   /** FeatureHub says the environment is stale. @return false if it was ignored, as the context has changed */
   public boolean markEnvironmentStale() {
-    return repository.applyForContext(context, repository::markEnvironmentStale);
+    return apply(repository::markEnvironmentStale);
   }
 }

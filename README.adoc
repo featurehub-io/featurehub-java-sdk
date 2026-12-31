@@ -47,6 +47,10 @@ framework (which they also need). A basic OKHttp client will usually require:
   Jackson 3 / `common-jacksonv3` requires Java 17+ and is published under `v17-and-above/support/`.
 - an SLF4j implementation - we use `io.featurehub.sdk.composites:sdk-composite-logging:1+` ( link:support/composite-logging/pom.xml ) in this SDK but it is only the API that is a required dependency and we expect you to provide one.
 
+The SDK may log while it holds one of its own locks. Your logger (an SLF4J appender, say) must not wait for another
+thread that uses the SDK, or both can wait for good. A logger that writes, or hands what it is given to a thread of its
+own, is fine.
+
 Jersey 2 and Jersey 3 have equivalent dependencies in `io.featurehub.sdk:java-client-jersey2:3+` and `io.featurehub.sdk:java-client-jersey3:3+` respectively. We also do not include the foundation libraries for these
 in our dependencies as we assume you have them in your stack already, which is why you are choosing those
 implementations.
@@ -271,7 +275,7 @@ no longer served).
 
 |`Failed`
 |The connection stopped for good before any features arrived (e.g. an invalid API key). The SDK will stop
-retrying. This requires operator intervention (fix the key or server configuration) and a restart.
+retrying. This requires operator intervention (fix the key or server configuration) and a new connection.
 |===
 
 Once your SDK has the list of features it goes into `Ready`. It only ever becomes `Failed` from `NotReady`: if the
@@ -281,8 +285,17 @@ connection stops for good after features have arrived, it becomes `Stale` and ke
 so if the first response brings features and also stops the connection, the listener may be told `Stale` without
 ever being told `Ready`. Code waiting for the first features should go on for `Stale` as well as `Ready`.
 
-To tell the two reasons for stopping apart, listen for connection events. Each is sent once, a listener added
-later is told about any that already happened, and they come after the readiness change:
+"For good" means for that connection. Once you have fixed the cause (a key restored on the server, say), close the
+connection with `closeEdge()` and make a new one (see <<Changing the connection mode>>): the new connection starts
+afresh. `isConnectionFailed()` and `isEnvironmentStale()` become false as it is made, `Failed` goes back to
+`NotReady`, the features held stay in use, and readiness is `Stale` until the new connection's features make it
+`Ready`. If the new connection stops as well, the listeners are told again. Closing the connection on its own changes
+nothing.
+
+To tell the two reasons for stopping apart, listen for connection events. Each is sent once for a connection, a
+listener added later is told about any that already happened, and they come after the readiness change. A listener
+is only told an event, or a readiness, that is still true when its turn comes: if an earlier listener has replaced
+the connection, the ones after it are not told that the old one stopped.
 
 [source,java]
 ----
@@ -1134,6 +1147,26 @@ NOTE: `LocalYamlFeatureStore` seeds the repository (as if features arrived from 
 repository to report `Ready` status and when you want features visible to all listeners; use the
 interceptor when you want a lightweight per-evaluation override on top of live server data.
 
+=== Writing your own store
+
+A store of your own that gives the repository features it has kept (from a cache or a database, say) MUST give them
+with a source whose name ends in `-store`, such as `"my-cache-store"`:
+
+[source,java]
+----
+repository.updateFeatures(cachedFeatures, "my-cache-store");
+----
+
+Any source ending in `-store` is a store, and every other source is taken to be FeatureHub, or to stand for it. This
+matters because:
+
+* A store's features are not FeatureHub's answer. With a server evaluated key, building the same context again
+  still asks FeatureHub if only a store has brought its features.
+* A store's copy of a feature from before FeatureHub renamed it doesn't undo the rename.
+* Other stores, such as the Redis store, don't write a store's features as if they came from FeatureHub.
+
+`ClientFeatureRepository.isStoreSource(source)` tells you whether a source counts as a store.
+
 == Redis Session Store
 
 The `io.featurehub.sdk:redis-store` module persists the feature set to Redis and keeps multiple SDK
@@ -1406,6 +1439,13 @@ public Future<Readiness> contextChange(String header, String contextSha) {
 A receiver ignores features, single updates, deletes, failures and a stale environment once the context has changed.
 Checking that and applying them is one step, whatever thread calls it. Notifying the repository directly still works,
 and is fine for an edge service that is never given a context.
+
+Your supplier can make a connection while it is making another, by calling `fhConfig.init()` after
+`fhConfig.closeEdge()`, say. The newer connection is then used, and the older one is closed unless your supplier
+returns the same object. Anything the older one reports while it is still being made is ignored, if it reports it
+through a `FeatureReceiver` it took, or reports it directly to the repository on the thread making it. If it reports
+it directly to the repository from another thread, the SDK cannot tell which connection reported it, and treats it as
+the newer one's. So report through a receiver.
 
 === Customising the repository
 

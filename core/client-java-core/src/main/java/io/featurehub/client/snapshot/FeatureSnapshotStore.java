@@ -124,7 +124,7 @@ public class FeatureSnapshotStore implements RawUpdateFeatureListener {
     synchronized (lock) {
       // copy.out_of_date_store: what another store sent may be a copy from before a rename the repository kept, so
       // the copy is the repository's features, which are applied by then
-      replace(ClientFeatureRepository.STORE_SOURCES.contains(source) ? SnapshotSupport.heldFeatures(repository) : features);
+      replace(ClientFeatureRepository.isStoreSource(source) ? SnapshotSupport.heldFeatures(repository) : features);
       ready = true;
     }
   }
@@ -134,7 +134,7 @@ public class FeatureSnapshotStore implements RawUpdateFeatureListener {
     if (SOURCE.equals(source) || feature.getId() == null) return;
 
     synchronized (lock) {
-      if (ClientFeatureRepository.STORE_SOURCES.contains(source)) {
+      if (ClientFeatureRepository.isStoreSource(source)) {
         // copy.out_of_date_store, as for a full set
         replace(SnapshotSupport.heldFeatures(repository));
         return;

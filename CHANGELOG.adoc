@@ -122,7 +122,58 @@ Changed behaviour:
   queue: one told after a connection was replaced is not told the old readiness (a late `Ready` or `Stale`). The
   change that replaced it is told next, so the last readiness heard is still the current one. This is checked for each
   listener, as one may change readiness when it is told. Closing tells each listener `Stale` and then `NotReady` if it
-  last heard `Ready`, so a `Stale` still waiting to be told when the repository closes is not lost.
+  last heard `Ready`, so a `Stale` still waiting to be told when the repository closes is not lost. A connection
+  event is told to each listener only if no connection has replaced the one it is about, so the listeners after one
+  that replaces the connection are not told that the old one stopped.
+- A connection made in place of one that stopped for good (a 4xx, a 236 or `edge.stale`), with `closeEdge()` and
+  then `init()`, `newContext()` or a passive read, starts afresh. `isConnectionFailed()` and `isEnvironmentStale()`
+  become false as it is made, `Failed` goes back to `NotReady`, the features held stay in use, and its features make
+  readiness `Ready`. They stayed `Stale` for good before. If it stops too, the listeners are told again.
+- A FeatureHub URL whose host name has a `%` in it (`http://password%40host`, most likely a mistyped password) is
+  refused when the config is made, before anything is sent or looked up, and nothing of it is logged. The host name is
+  found as the most lenient HTTP clients find it: around control characters and spaces, after any number of slashes,
+  none included, and with a backslash as a slash (`http:/\password%C3%A9/`, `http:///password%61x/`).
+- A stop that your own transport reports while it is being made, in place of one that had stopped, is kept: the
+  replacement cleared it.
+- With a server evaluated key, a change of the user's own context (their plan, say) made while the connection is being
+  replaced reaches the new connection. It went only to the old one, so the new one asked for the old context.
+- A connection that reports a failure as it is made, and is replaced at once by a listener, no longer takes the place of
+  its replacement: the newest is used, and the one that failed is closed.
+- If a store has brought features since the connection failed, the connection that replaces it makes readiness
+  `Stale`, not `NotReady`.
+- A supplier given to `setEdgeService` that returns no connection is an error, and is not asked again until another
+  supplier is set.
+- No listener is called while the config holds the lock it makes a connection with. With a repository whose executor
+  runs listeners on the caller's thread, a listener told of a failure as the connection was made, which waited for
+  another thread to replace the connection, waited for good. The Redis store, too, now lets go of its lock before a
+  listener is told of the features it brings.
+- Closing waits a second at most, not two, for a listener still being told something on another thread.
+- With a server evaluated key, building the user's context again unchanged asks nothing once FeatureHub has answered
+  it on this connection; while its request is in flight it waits for that request. It asks again if that request
+  failed, or if only a store has brought features. Your own `EdgeService` was asked each time.
+- The README says that your logger must not wait for another thread that uses the SDK, as the SDK may log while
+  holding one of its locks.
+- If your supplier given to `setEdgeService` makes a newer connection while it is still making one, what the older
+  one reports from then until it is made (features, a failure, a stale environment) is ignored, unless both are the
+  same object. That is so for what it reports through a `FeatureReceiver`, and for what it reports to the repository
+  on the thread making it. The README says what the SDK cannot tell apart.
+- With a server evaluated key and a repository whose executor runs listeners on the caller's thread, a listener told
+  `Stale` as the user's context changes, that changes it again there and then, left the older context asked for
+  after the newer one, and its features used. The older one is no longer asked for. With the Jersey clients' streaming
+  connection the older one could still be asked for after the newer, as each connection is opened on a thread of its
+  own. They are now opened one at a time, and one replaced before it is opened is not opened.
+- With a client evaluated key and an interval of 0, `init()` again asks FeatureHub once more if no request has
+  succeeded yet and polling has not stopped for good. It asked nothing, so an application whose one request failed had
+  no way to ask again. Building a context still asks nothing.
+- With a server evaluated key, a connection of your own that brings the user's full set and then throws (or fails its
+  result) has answered: building the same context again no longer asks again.
+- A source is a store's if its name ends in `-store`, your own store's included: `ClientFeatureRepository.isStoreSource`.
+  Only the SDK's own stores' names counted before, so another store's features were taken for FeatureHub's, and the
+  Redis store wrote them. The README says to name your own store's source that way.
+- A store's copy of a feature under a key it has since been renamed from is out of date at a lower version too, not only
+  at the version held: it no longer takes the place of the feature that has that key now.
+- A store's out of date copies are set aside before one feature is taken for each key, so one under a key another
+  feature now has (two features renamed with no new version, and one changed since) no longer hides that feature.
 - A `regex` strategy reads a character outside the Basic Multilingual Plane (an emoji, say) as one character, where
   JavaScript reads two. This is now documented.
 - A feature whose key changes (same id) moves to its new key, whether it comes in a full set or on its own, and at the

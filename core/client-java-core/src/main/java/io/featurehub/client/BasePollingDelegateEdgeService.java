@@ -108,6 +108,37 @@ abstract public class BasePollingDelegateEdgeService implements EdgeService {
     return submit(me, () -> request(change));
   }
 
+  @Override
+  public @NotNull Future<Readiness> initialise() {
+    // featurehub-protocol.yaml polling_transport.context_changed.initialised_again: with a client evaluated key no
+    // context is sent, so building one never asks again. With an interval of 0 an application whose requests have all
+    // failed would then have no way to ask, so initialising again asks once more, until one has succeeded.
+    if (edgeService.isClientEvaluation() && !edgeService.isStopped() && !repo.sourceAnsweredContext()) {
+      final ContextChange change = new ContextChange(null, "0");
+      final Object me = new Object();
+      boolean ask = false;
+
+      synchronized (edgeService) {
+        // not asked yet: contextChange asks, as it does the first time
+        if (!edgeService.needsContextChange(change.header, change.contextSha)) {
+          if (requester != null) {
+            return waitForRequest();
+          }
+
+          requester = me;
+          fetchingContext = change.contextSha;
+          ask = true;
+        }
+      }
+
+      if (ask) {
+        return submit(me, () -> request(change));
+      }
+    }
+
+    return contextChange(null, "0");
+  }
+
   private Future<Readiness> request(@NotNull ContextChange change) {
     // this replaces any poll that is scheduled, and schedules the next one when it finishes
     prePollActivity();

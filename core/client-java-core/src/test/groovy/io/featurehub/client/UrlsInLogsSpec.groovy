@@ -191,6 +191,24 @@ class UrlsInLogsSpec extends Specification {
       recorder.leaks(SECRETS) == []
   }
 
+  def "host_name_escapes: a host name with a % in it (#url) is refused when the config is made, with nothing of it said"() {
+    when:
+      make(url)
+    then:
+      def e = thrown(FeatureHubValidationException)
+      e.message.contains('host name')
+      !e.message.toLowerCase().contains('chago')
+      !e.message.toLowerCase().contains('kwong')
+      recorder.leaks(['chago', 'Chago', 'CHAGO']).isEmpty()
+    where:
+      [url, make] << [['http://chago-secret%40kwong.example.com/', 'http://chago-secret%2Fx/', 'http://CHAGO-secret%c3%a9/',
+                       'chago-secret%40kwong.example.com/', 'http://chago-secret%25x/', '\u0001http://chago-secret%C3%A9/',
+                       'http:/\\chago-secret%C3%A9/', 'http:///chago-secret%61x/', 'https:///ling@chago-secret%C3%A9',
+                       'http:chago-secret%61x/', 'http:/chago-secret%61x/', 'http://\\/chago-secret%61x/'],
+                      [{ String u -> new EdgeFeatureHubConfig(u, 'a1b2c3d4-0000-4000-8000-000000000001/key') },
+                       { String u -> EdgeFeatureHubConfig.forFeaturesUrl(u + 'api/features') }]].combinations()
+  }
+
   def "the safe forms: a URL's scheme, host and port only; an error's kind; a key or version only if valid"() {
     expect:
       SafeLog.url(LEAK) == 'http://edge.omu.co:8085'
@@ -221,6 +239,28 @@ class UrlsInLogsSpec extends Specification {
       // protocol 1.28.5: a host name with a % in it is not valid
       SafeLog.url('http://chago-secret%40kwong.example.com/').contains('cannot be read')
       SafeLog.url('http://kwong.example.com:8085/') == 'http://kwong.example.com:8085'
+      // protocol 1.28.6 host_name_escapes: a host name with a % in it is refused, any case, with or without http://
+      ['http://chago-secret%40kwong.example.com/', 'http://chago-secret%2Fx/', 'http://chago-secret%C3%A9/',
+       'chago-secret%2fx/', 'kwong:1@chago-secret%c3%a9:8085/isaan', '//chago-secret%40kwong.example.com'].every {
+        SafeLog.hostNameHasEscape(it) }
+      // protocol 1.28.8: %25 too, and what a parser that strips control characters and spaces, drops tabs and line
+      // breaks, and reads a backslash as a slash (OkHttp's, browsers') takes as the host name
+      ['http://chago-secret%25x/', '\u0001http://chago-secret%C3%A9/', ' http://chago-secret%C3%A9/ ',
+       'http:/\\chago-secret%C3%A9/', 'http:\\\\chago-secret%C3%A9\\', 'http:\\/chago-secret%C3%A9/',
+       'http://chago-se\tcret%C3%A9/', 'ht\ntp://chago-secret%C3%A9/', '\\\\chago-secret%2Fx/',
+       'http:chago-secret%2Fx/'].findAll { !SafeLog.hostNameHasEscape(it) } == []
+      // protocol 1.28.9: any number and mix of slashes after the scheme, %61 (which libcurl would take), each with no
+      // http:// too
+      ['http:///chago-secret%61x/', 'https:///ling@chago-secret%C3%A9', 'http:/\\chago-secret%61x/',
+       'http:\\/chago-secret%61x/', 'http:////\\chago-secret%61x/', 'chago-secret%61x/', 'ling@chago-secret%C3%A9',
+       '///chago-secret%61x/'].findAll { !SafeLog.hostNameHasEscape(it) } == []
+      // protocol 1.28.10: no slash or one after the scheme, and others after the first two
+      ['http:chago-secret%61x/', 'http:/chago-secret%61x/', 'http://\\/chago-secret%61x/']
+        .findAll { !SafeLog.hostNameHasEscape(it) } == []
+      // a relative path has no host name
+      ['/isaan%2Ffeatures', 'isaan/features%2F'].findAll { SafeLog.hostNameHasEscape(it) } == []
+      ['http://kwong.example.com/chago%40secret?x=%40', 'http://kwong:chago%40secret@kwong.example.com/',
+       'http://[fe80::1%25en0]:8085/', null].every { !SafeLog.hostNameHasEscape(it) }
       // the known limit: a password that is only digits, with no host name, is a port
       SafeLog.url('http://kwong:12345/isaan') == 'http://kwong:12345'
       SafeLog.error(new IOException(LEAK)) == 'java.io.IOException'

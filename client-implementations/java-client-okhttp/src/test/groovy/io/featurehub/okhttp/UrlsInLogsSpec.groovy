@@ -47,6 +47,22 @@ class UrlsInLogsSpec extends Specification {
     'no scheme, and a password as the host': "//${PASSWORD}/isaan".toString(),
     // protocol 1.28.5: a host name with a % in it
     'a password and %40 in the host name' : "http://${PASSWORD}%40kwong.example.com/".toString(),
+    // protocol 1.28.6 host_name_escapes: refused when the config is made, with or without http://
+    'a password and %2F in the host name' : "http://${PASSWORD}%2Fx/".toString(),
+    'a password and %C3%A9 in the host name': "http://${PASSWORD}%C3%A9/".toString(),
+    '%40 in the host name, no http://'    : "${PASSWORD}%40kwong.example.com/".toString(),
+    // protocol 1.28.8: %25, and a host name found around a control character and a backslash
+    'a password and %25 in the host name' : "http://${PASSWORD}%25x/".toString(),
+    'a control character before the URL'  : "\u0001http://${PASSWORD}%C3%A9/".toString(),
+    'a backslash for a slash'             : "http:/\\${PASSWORD}%C3%A9/".toString(),
+    // protocol 1.28.9: three slashes, and a user before the host name
+    'three slashes and %61'               : "http:///${PASSWORD}%61x/".toString(),
+    'three slashes, a user and %C3%A9'    : "https:///ling@${PASSWORD}%C3%A9".toString(),
+    'a backslash then a slash, and %61'   : "http:\\/${PASSWORD}%61x/".toString(),
+    // protocol 1.28.10: no slash, one slash, and a backslash after the first two
+    'no slash and %61'                    : "http:${PASSWORD}%61x/".toString(),
+    'one slash and %61'                   : "http:/${PASSWORD}%61x/".toString(),
+    'a backslash after two slashes'       : "http://\\/${PASSWORD}%61x/".toString(),
   ]
 
   MockWebServer server = new MockWebServer()
@@ -138,7 +154,11 @@ class UrlsInLogsSpec extends Specification {
       written.toString()
     }
 
-    return recorder.leaks(SECRETS) + texts.findAll { text -> SECRETS.any { text.contains(it) } }
+    // the start of the password, in any case, as parsers write host names in lowercase and rewrite the rest
+    // (conformance urls-in-logs, protocol 1.28.6)
+    def start = PASSWORD.substring(0, 5).toLowerCase()
+    return recorder.leaks(SECRETS) + texts.findAll { text -> SECRETS.any { text.contains(it) } } +
+      (recorder.lines() + texts).findAll { it.toLowerCase().contains(start) }
   }
 
   def "stack-traces: the check sees the key in an error's cause, or in one suppressed by it"() {
@@ -229,16 +249,17 @@ class UrlsInLogsSpec extends Specification {
   def "an update, #how: neither the logs nor any error has the password, the query or the key"() {
     given:
       answer = how
-      config = new EdgeFeatureHubConfig(REFUSED[how] ? "${REFUSED[how]}?token=${TOKEN}" : host(how), API_KEY)
-      def client = new TestClient(config, Duration.ofMillis(500))
       def errors = []
+      TestClient client = null
     when:
       try {
+        config = new EdgeFeatureHubConfig(REFUSED[how] ? "${REFUSED[how]}?token=${TOKEN}" : host(how), API_KEY)
+        client = new TestClient(config, Duration.ofMillis(500))
         client.setFeatureState(API_KEY, 'juad', new FeatureStateUpdate().value(true))
       } catch (Exception e) {
         errors << e
       } finally {
-        client.close()
+        client?.close()
       }
     then:
       leaked(errors) == []

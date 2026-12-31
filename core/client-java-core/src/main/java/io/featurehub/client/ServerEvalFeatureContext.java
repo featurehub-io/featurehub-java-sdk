@@ -11,6 +11,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,6 +36,22 @@ public class ServerEvalFeatureContext extends BaseClientContext {
   // what the last context sent waits on, which init() on a running connection gives back (one_user_enforced
   // .already_running)
   private volatile CompletableFuture<ClientContext> lastBuild;
+  // the last context asked for, of which connection, and its answer: the same context asked for again waits for it if
+  // it is in flight, asks again if it failed, and otherwise asks nothing once the source has answered
+  // (featurehub-protocol.yaml polling_transport.context_changed.same_context)
+  private volatile Ask lastAsk;
+
+  private static final class Ask {
+    final EdgeService edge;
+    final String header;
+    final Future<?> answer;
+
+    Ask(EdgeService edge, String header, Future<?> answer) {
+      this.edge = edge;
+      this.header = header;
+      this.answer = answer;
+    }
+  }
   private final RepositoryEventHandler newFeatureStateHandler;
   private final RepositoryEventHandler featureUpdatedHandler;
 
@@ -138,9 +155,76 @@ public class ServerEvalFeatureContext extends BaseClientContext {
     // connection included, never an empty one (transport.replaced_connection.carry_on)
     if (contextGiven) {
       final String header = xHeader;
-      edge.contextAttributes(givenAttributes);
-      edge.contextChange(header, FeatureStateUtils.contextSha(header));
+      ask(edge, header, FeatureStateUtils.contextSha(header), true);
     }
+  }
+
+  /** Gives the connection the context, and remembers the answer. One that throws has failed, and is asked again. */
+  private Future<?> ask(@NotNull EdgeService edge, @Nullable String header, @Nullable String contextSha,
+                        boolean withAttributes) {
+    try {
+      if (withAttributes) {
+        edge.contextAttributes(givenAttributes);
+      }
+
+      final Future<?> answer = edge.contextChange(header, contextSha);
+      lastAsk = new Ask(edge, header, answer);
+      return answer;
+    } catch (RuntimeException e) {
+      final CompletableFuture<Object> failed = new CompletableFuture<>();
+      failed.completeExceptionally(e);
+      lastAsk = new Ask(edge, header, failed);
+      throw e;
+    }
+  }
+
+  // done, without failing
+  private static boolean answered(@NotNull Future<?> answer) {
+    if (!answer.isDone() || answer.isCancelled()) {
+      return false;
+    }
+
+    if (answer instanceof CompletableFuture) {
+      return !((CompletableFuture<?>) answer).isCompletedExceptionally();
+    }
+
+    try {
+      answer.get();
+      return true;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /**
+   * The context it is asked for is the one last asked for of this connection: its request in flight, or null if it
+   * must be asked again (it failed before the source brought its full set, or only a store has brought features). One the source has answered, or that has
+   * stopped for good, needs nothing: a completed answer.
+   */
+  private @Nullable Future<?> sameContext(@NotNull EdgeService edge, @Nullable String header) {
+    final Ask ask = lastAsk;
+
+    if (!contextGiven || ask == null || ask.edge != edge || !Objects.equals(ask.header, header) ||
+        !Objects.equals(xHeader, header)) {
+      return null;
+    }
+
+    if (!ask.answer.isDone()) {
+      return ask.answer;
+    }
+
+    if (answered(ask.answer) && (repository.sourceAnsweredContext() || repository.isConnectionFailed() ||
+        repository.isEnvironmentStale())) {
+      return ask.answer;
+    }
+
+    // a connection that brought the full set and then failed has answered: its error was the first build's to give
+    // (featurehub-protocol.yaml polling_transport.context_changed.same_context)
+    if (repository.sourceAnsweredContext()) {
+      return CompletableFuture.completedFuture(null);
+    }
+
+    return null;
   }
 
   /**
@@ -151,11 +235,35 @@ public class ServerEvalFeatureContext extends BaseClientContext {
     return contextGiven;
   }
 
+  /**
+   * Sends the change to the connection the build started with. If the config has replaced it meanwhile, the new one
+   * may have been given the context as it was before this change: it is sent there too, and that is what is waited for
+   * (featurehub-protocol.yaml transport.replaced_connection.carry_on). xHeader has the new context by now, so a
+   * replacement made from here on is given it.
+   */
+  private Future<?> changeOn(@NotNull EdgeService started, @Nullable String newHeader, @Nullable String contextSha) {
+    // buildContext gave it the attributes already
+    final Future<?> change = ask(started, newHeader, contextSha, false);
+    final EdgeService current = this.edgeService;
+
+    if (current == started) {
+      return change;
+    }
+
+    return ask(current, newHeader, contextSha, true);
+  }
+
   private Future<ClientContext> buildContext() {
     // one connection for the whole build, though the config may replace it meanwhile
     final EdgeService edgeService = this.edgeService;
     String newHeader = FeatureStateUtils.generateXFeatureHubHeaderFromMap(attributes);
     final String contextSha = FeatureStateUtils.contextSha(newHeader);
+    final Future<?> asked = sameContext(edgeService, newHeader);
+
+    if (asked != null) {
+      return waitFor(asked);
+    }
+
     // before anything is told of the change: a client that sends the attributes themselves builds its request from them
     givenAttributes = new HashMap<>(attributes);
     edgeService.contextAttributes(attributes);
@@ -178,12 +286,24 @@ public class ServerEvalFeatureContext extends BaseClientContext {
       }
     }
 
+    // a listener told of the change (Stale, with an executor that runs it on this thread) changed the user's context
+    // again there and then, and that build has asked for it: this older one is not asked for after it, and what is
+    // waited for is the newer one's answer
+    final Ask newer = lastAsk;
+
+    if (!Objects.equals(xHeader, newHeader) && newer != null) {
+      return waitFor(newer.answer);
+    }
+
     // the connection has the context now (contextChanging above, or the change itself), so a read may refresh
     contextGiven = true;
-    Future<?> change = edgeService.contextChange(newHeader, contextSha);
+    final Future<?> change = changeOn(edgeService, newHeader, contextSha);
 
-    xHeader = newHeader;
+    return waitFor(change);
+  }
 
+  /** What build() gives back: done once the change's answer is, or the limit has passed. */
+  private Future<ClientContext> waitFor(@NotNull Future<?> change) {
     // the config has closed: there is nothing to wait for, nor a thread to wait on
     if (repository.getExecutor() != null && repository.getExecutor().isShutdown()) {
       return CompletableFuture.completedFuture(this);

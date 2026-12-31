@@ -21,6 +21,18 @@ class ClientEvalFeatureContext extends BaseClientContext {
   // this doesn't matter for client eval
   @Override
   public Future<ClientContext> build() {
+    return start(false);
+  }
+
+  /**
+   * init(): as build(), and with polling whose requests have all failed, it asks once more
+   * (featurehub-protocol.yaml polling_transport.context_changed.initialised_again).
+   */
+  Future<ClientContext> initialise() {
+    return start(true);
+  }
+
+  private Future<ClientContext> start(boolean initialising) {
     // A client evaluated context is evaluated against the features held (featurehub-protocol.yaml
     // providers.context_change.when_local): this only makes sure the connection has started. That is done from the
     // caller's thread, and get() waits for its first request in the thread that calls it. A thread of the
@@ -28,7 +40,7 @@ class ClientEvalFeatureContext extends BaseClientContext {
     final Future<Readiness> started;
 
     try {
-      started = edgeService.contextChange(null, "0");
+      started = initialising ? edgeService.initialise() : edgeService.contextChange(null, "0");
     } catch (RejectedExecutionException e) {
       // the config has closed: there is no connection to start, nor a thread to start it on
       return CompletableFuture.completedFuture(this);

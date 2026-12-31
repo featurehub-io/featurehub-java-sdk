@@ -274,6 +274,9 @@ class RepositoryReadinessSpec extends Specification {
         }
         heard << r
       })
+      // it is told NotReady only if that is still so when its turn comes, so the features wait for it
+      def until = System.currentTimeMillis() + 5000
+      while (heard.isEmpty() && System.currentTimeMillis() < until) Thread.sleep(5)
     when: "the features arrive and the listener is still being told Ready when the repository closes"
       threaded.updateFeatures([fs('ling', true)])
       telling.await(5, java.util.concurrent.TimeUnit.SECONDS)
@@ -302,11 +305,37 @@ class RepositoryReadinessSpec extends Specification {
           done.countDown()
         }
       })
+      // it is told NotReady only if that is still so when its turn comes, so the features wait for it
+      def until = System.currentTimeMillis() + 5000
+      while (heard.isEmpty() && System.currentTimeMillis() < until) Thread.sleep(5)
     when:
       threaded.updateFeatures([fs('ling', true)])
     then:
       done.await(5, java.util.concurrent.TimeUnit.SECONDS)
       heard == [Readiness.NotReady, Readiness.Ready, Readiness.Stale, Readiness.NotReady]
+    cleanup:
+      pool?.shutdownNow()
+  }
+
+  def "no_locks: close waits a second at most for a listener still being told something on another thread"() {
+    given:
+      def pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+      def threaded = new ClientFeatureRepository(pool)
+      def telling = new java.util.concurrent.CountDownLatch(1)
+      threaded.addReadinessListener({ r ->
+        if (r == Readiness.Ready) {
+          telling.countDown()
+          Thread.sleep(3000)
+        }
+      })
+      threaded.updateFeatures([fs('ling', true)])
+      telling.await(5, java.util.concurrent.TimeUnit.SECONDS)
+    when:
+      def started = System.nanoTime()
+      threaded.close()
+      def tookMs = (System.nanoTime() - started) / 1_000_000
+    then:
+      tookMs <= 1100
     cleanup:
       pool?.shutdownNow()
   }

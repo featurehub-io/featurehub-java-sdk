@@ -93,6 +93,57 @@ public interface InternalFeatureRepository extends FeatureRepository {
   void contextChanging();
 
   /**
+   * Another connection has been made in place of the last (featurehub-protocol.yaml
+   * transport.replaced_connection.starts_afresh): if that had stopped for good, this one is not, so connection_failed
+   * and environment_stale are cleared, and Failed becomes NotReady.
+   */
+  default void connectionReplaced() {
+  }
+
+  /**
+   * A connection is about to be made in place of the last: what it reports as it is made is its own, and
+   * {@link #connectionReplaced()} does not clear it.
+   */
+  default void connectionReplacing() {
+  }
+
+  /**
+   * The config is about to ask for a connection on this thread. What is reported on this thread while it is made, once
+   * a newer connection has been made meanwhile (the provider of connections can make one), is held back
+   * (featurehub-protocol.yaml repository.connection_events.superseded). Calls nest, each ended by
+   * {@link #madeConnection(boolean)}.
+   */
+  default void makingConnection() {
+  }
+
+  /**
+   * The connection {@link #makingConnection()} started has been made, or could not be. What it reported that was held
+   * back is applied if it is the connection in use (the same object as the newer one), and ignored if not.
+   */
+  default void madeConnection(boolean inUse) {
+  }
+
+  /**
+   * The config is about to make a connection while holding its own lock: what this thread would run meanwhile (a
+   * listener, say) waits until {@link #releaseListeners()}. Calls nest.
+   */
+  default void holdListeners() {
+  }
+
+  /**
+   * @return true once the source (not a store) has sent a full set for the current context on the current
+   * connection: asking for the same context again needs nothing (featurehub-protocol.yaml
+   * polling_transport.context_changed.same_context)
+   */
+  default boolean sourceAnsweredContext() {
+    return false;
+  }
+
+  /** Runs what {@link #holdListeners()} held, once the outermost hold on this thread ends. Hold no lock. */
+  default void releaseListeners() {
+  }
+
+  /**
    * The context the SDK now asks for (its x-featurehub header, null for none), recorded before any transport is told of
    * it. From then on {@link #applyForContext} applies only what belongs to it (featurehub-protocol.yaml
    * transport.context_of_features). Each change counts on its own: after a change from a to b and back to a, what was

@@ -124,7 +124,13 @@ class EdgeFeatureHubConfigSpec extends Specification {
     then: "a client evaluated context starts the connection from the caller's thread, holding none of the repository's"
       ctx.edgeService == edgeClient
       ctx.repository == mockRepo
-      1 * edgeClient.contextChange(null, '0') >> CompletableFuture.completedFuture(Readiness.Ready)
+      1 * edgeClient.initialise() >> CompletableFuture.completedFuture(Readiness.Ready)
+      // what it tells as the connection is made is held until the config lets go of its lock (no_locks)
+      (1.._) * mockRepo.holdListeners()
+      (1.._) * mockRepo.releaseListeners()
+      // and what it reports while it is made is marked as its own (superseded)
+      1 * mockRepo.makingConnection()
+      1 * mockRepo.madeConnection(true)
       0 * _
   }
 

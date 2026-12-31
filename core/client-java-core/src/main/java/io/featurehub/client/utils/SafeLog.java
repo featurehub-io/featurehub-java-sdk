@@ -2,6 +2,8 @@ package io.featurehub.client.utils;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Locale;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -21,6 +23,7 @@ public final class SafeLog {
   private static final Pattern KEY = Pattern.compile("[A-Za-z0-9_.-]+");
   private static final Pattern VERSION = Pattern.compile("-?[0-9]+");
   private static final Pattern PORT = Pattern.compile("[0-9]*");
+  private static final Pattern SCHEME = Pattern.compile("([A-Za-z][A-Za-z0-9+.-]*):");
   private static final String CANNOT_BE_READ = "(a URL that cannot be read)";
 
   private SafeLog() {
@@ -80,6 +83,90 @@ public final class SafeLog {
     }
 
     return safe;
+  }
+
+  /**
+   * @return true if the URL's host name has a % in it (featurehub-protocol.yaml
+   * featurehub_edge.request_url.host_name_escapes): most likely a mistyped password (http://password%40host), which
+   * parsers decode and use, or quote in an error. Only the host name counts: an IPv6 address in brackets (its zone),
+   * a user name, a password, a path and a query can have one. With no http:// the URL is read as if it had one. It is
+   * read as the most lenient parsers read it (OkHttp's, browsers'): control characters and spaces around it are
+   * ignored, tabs and line breaks in it are dropped, and a backslash is a slash. A relative path has no host name
+   */
+  public static boolean hostNameHasEscape(@Nullable String original) {
+    if (original == null) {
+      return false;
+    }
+
+    final String url = lenient(original);
+    final Matcher scheme = SCHEME.matcher(url);
+    final int start;
+
+    if (scheme.lookingAt()) {
+      final int after = slashesFrom(url, scheme.end());
+      // http: and https: are read as if they had their slashes; another scheme with none is part of a host and port
+      final String name = scheme.group(1).toLowerCase(Locale.ROOT);
+      start = after > scheme.end() || name.equals("http") || name.equals("https") ? after : 0;
+    } else if (url.startsWith("//")) {
+      start = slashesFrom(url, 0);
+    } else if (url.startsWith("/")) {
+      return false;
+    } else {
+      start = 0;
+    }
+
+    int end = url.length();
+
+    for (int i = start; i < url.length(); i++) {
+      final char c = url.charAt(i);
+
+      if (c == '/' || c == '?' || c == '#') {
+        end = i;
+        break;
+      }
+    }
+
+    final String authority = url.substring(start, end);
+    final String host = authority.substring(authority.lastIndexOf('@') + 1);
+
+    return !host.startsWith("[") && host.indexOf('%') >= 0;
+  }
+
+  /** The URL as lenient parsers read it: trimmed of control characters and spaces, without tabs or line breaks. */
+  private static @NotNull String lenient(@NotNull String url) {
+    int from = 0;
+    int to = url.length();
+
+    while (from < to && url.charAt(from) <= ' ') {
+      from++;
+    }
+
+    while (to > from && url.charAt(to - 1) <= ' ') {
+      to--;
+    }
+
+    final StringBuilder result = new StringBuilder(to - from);
+
+    for (int i = from; i < to; i++) {
+      final char c = url.charAt(i);
+
+      if (c != '\t' && c != '\n' && c != '\r') {
+        result.append(c == '\\' ? '/' : c);
+      }
+    }
+
+    return result.toString();
+  }
+
+  /** @return the index after the slashes that start at from */
+  private static int slashesFrom(@NotNull String url, int from) {
+    int i = from;
+
+    while (i < url.length() && url.charAt(i) == '/') {
+      i++;
+    }
+
+    return i;
   }
 
   /**

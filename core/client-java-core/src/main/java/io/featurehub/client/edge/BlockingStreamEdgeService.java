@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * An SSE client for libraries whose connections are read by blocking until each event arrives (e.g. Jersey's
@@ -34,6 +35,9 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
   // the tasks making or reading our connections (including ones that have been replaced but are still finishing), so
   // closing can interrupt them all
   private final Set<Future<?>> connectTasks = ConcurrentHashMap.newKeySet();
+  // one connection is opened at a time, so a newer context is never asked for before an older one that was still
+  // opening: the older one is then found to be replaced, and closed (changed_by_a_listener)
+  private final ReentrantLock opening = new ReentrantLock();
 
   /**
    * A connection made by the client library.
@@ -212,6 +216,20 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
     final Stream source;
 
     try {
+      opening.lockInterruptibly();
+    } catch (InterruptedException e) {
+      // cancelled, as we were closed
+      Thread.currentThread().interrupt();
+      return;
+    }
+
+    try {
+      // replaced (by a newer context, say) while this waited: the older context must not be asked for after the newer
+      // one (featurehub-protocol.yaml providers.context_change.requests.changed_by_a_listener)
+      if (!connections.isCurrent(connection)) {
+        return;
+      }
+
       source = openStream(connection);
     } catch (LinkageError e) {
       log.error("You appear to have the wrong version of a library FeatureHub uses (e.g. Jersey or Jackson) in your " +
@@ -227,6 +245,8 @@ public abstract class BlockingStreamEdgeService extends StreamingEdgeService<Blo
       }
 
       return;
+    } finally {
+      opening.unlock();
     }
 
     if (!connections.attach(connection, source)) {
