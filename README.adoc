@@ -1173,7 +1173,14 @@ new RedisSessionStore(jedisPool, fhConfig);
 
 // with a UnifiedJedis (optimistic check-then-write)
 new RedisSessionStore(unifiedJedis, fhConfig);
+
+fhConfig.init();
 ----
+
+Create the store before the config starts its connection to FeatureHub (`init()`, `newContext()` or
+`waitForReady`). The store only hears what FeatureHub sends from then on: one created later doesn't hear the full set
+that came before it, so it can bring back a renamed feature's old key from Redis, and it doesn't fill an empty Redis
+until FeatureHub next has a change.
 
 === Configuration
 
