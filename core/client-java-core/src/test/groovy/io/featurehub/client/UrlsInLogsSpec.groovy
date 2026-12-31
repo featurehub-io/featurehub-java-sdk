@@ -218,6 +218,9 @@ class UrlsInLogsSpec extends Specification {
       SafeLog.url('kwong://chago-secret/isaan').contains('cannot be read')
       SafeLog.url('//chago-secret/isaan').contains('cannot be read')
       SafeLog.url('https://isaan.example/api/features?userkey=ling') == 'https://isaan.example'
+      // protocol 1.28.5: a host name with a % in it is not valid
+      SafeLog.url('http://chago-secret%40kwong.example.com/').contains('cannot be read')
+      SafeLog.url('http://kwong.example.com:8085/') == 'http://kwong.example.com:8085'
       // the known limit: a password that is only digits, with no host name, is a port
       SafeLog.url('http://kwong:12345/isaan') == 'http://kwong:12345'
       SafeLog.error(new IOException(LEAK)) == 'java.io.IOException'
