@@ -121,6 +121,43 @@ class ContextChangeRequestsSpec extends Specification {
       transport << ['polling', 'streaming']
   }
 
+  def "changed_by_a_listener: ling's plan changes to paid, and a listener told Stale changes it to gold there and then: gold is the last asked for, and its features read (#transport, #executor)"() {
+    given:
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      if (executor == 'direct') {
+        config.setRepository(new io.featurehub.client.ClientFeatureRepository(
+          [execute: { Runnable r -> r.run() }, submit: { Object task -> def f = new java.util.concurrent.FutureTask(task); f.run(); f },
+           isShutdown: { false }, shutdownNow: { -> [] }] as java.util.concurrent.ExecutorService))
+      }
+      switch (transport) {
+        case 'active': config.restActive(Duration.ofSeconds(180)); break
+        case 'passive': config.restPassive(Duration.ofSeconds(180)); break
+        default: config.streaming()
+      }
+      def ling = config.newContext().userKey('ling').attr('plan', 'free')
+      ling.build().get(5, TimeUnit.SECONDS)
+      waitFor { ling.feature('whose').string == 'free' }
+      def once = new java.util.concurrent.atomic.AtomicBoolean()
+      config.addReadinessListener({ rd ->
+        if (rd == Readiness.Stale && once.compareAndSet(false, true)) {
+          ling.attr('plan', 'gold').build()
+        }
+      })
+    when:
+      ling.attr('plan', 'paid').build()
+      waitFor { ling.feature('whose').string == 'gold' }
+      Thread.sleep(500)
+    then:
+      once.get()
+      requests.last().plan == 'gold'
+      ling.feature('whose').string == 'gold'
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      [transport, executor] << [['active', 'passive', 'streaming'], ['direct', 'threads']].combinations()
+  }
+
   def "superseded-rejection: a #status to the free plan's request after the plan changed to paid stops nothing (#transport)"() {
     given:
       config(transport)
@@ -265,6 +302,192 @@ class ContextChangeRequestsSpec extends Specification {
       FeatureHubEnvironment.setSource(null)
   }
 
+  def "same_context: a store's features make ling Ready, the first request fails, and building the same context again asks again (#mode 0)"() {
+    given: "a store has brought features, and ling's first request will fail"
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      statuses.free = 503
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      mode == 'active' ? config.restActive(0) : config.restPassive(0)
+      config.internalRepository.updateFeatures([new io.featurehub.sse.model.FeatureState()
+        .id(UUID.fromString('a1b2c3d4-0000-4000-8000-0000000000f1')).key('whose').version(1)
+        .type(io.featurehub.sse.model.FeatureValueType.STRING).value('stored').l(false)], 'local-yaml-store')
+    when: "ling's context is built, and its request fails"
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      ctx.build().get(5, TimeUnit.SECONDS)
+      waitFor { requests.size() == 1 }
+      Thread.sleep(200)
+    then: "the store's features stay in use"
+      ctx.feature('whose').string == 'stored'
+    when: "FeatureHub answers again, and the same context is built again"
+      statuses.remove('free')
+      ctx.build().get(5, TimeUnit.SECONDS)
+      waitFor { requests.size() == 2 }
+      waitFor { ctx.feature('whose').string == 'free' }
+    then: "it asked again, for ling's context"
+      requests[1].header == 'plan=free,userkey=ling'
+      config.readiness == Readiness.Ready
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      mode << ['active', 'passive']
+  }
+
+  def "same_context: ling's answered connection is rejected and replaced, the new one's first request is a 503, and building the same context again asks once more (#mode 0)"() {
+    given: "ling's context has been answered"
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      mode == 'active' ? config.restActive(0) : config.restPassive(0)
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      ctx.build().get(5, TimeUnit.SECONDS)
+      waitFor { ctx.feature('whose').string == 'free' }
+    when: "the connection is rejected and replaced, and the new one's first request gets a 503"
+      config.internalRepository.notify(io.featurehub.sse.model.SSEResultState.FAILURE, 'test')
+      statuses.free = 503
+      config.closeEdge()
+      config.init().get(5, TimeUnit.SECONDS)
+      waitFor { requests.size() == 2 }
+      Thread.sleep(200)
+    then:
+      requests[1].plan == 'free'
+    when: "FeatureHub answers again, and the same context is built again"
+      statuses.remove('free')
+      ctx.build().get(5, TimeUnit.SECONDS)
+      waitFor { requests.size() == 3 }
+      Thread.sleep(200)
+    then: "it asked once more, for ling's context, and is Ready"
+      requests.size() == 3
+      requests[2].header == 'plan=free,userkey=ling'
+      config.readiness == Readiness.Ready
+    when: "built again once it has answered"
+      ctx.build().get(5, TimeUnit.SECONDS)
+      Thread.sleep(200)
+    then: "nothing is asked"
+      requests.size() == 3
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      mode << ['active', 'passive']
+  }
+
+  def "initialised_again: a client evaluated key with an interval of 0 whose request succeeded, initialised again, makes no request, nor does a context built (#mode 0)"() {
+    given:
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY + '*client-key')
+      mode == 'active' ? config.restActive(0) : config.restPassive(0)
+      config.init().get(5, TimeUnit.SECONDS)
+      waitFor { config.readiness == Readiness.Ready }
+      def before = requests.size()
+    when:
+      config.init().get(5, TimeUnit.SECONDS)
+      Thread.sleep(300)
+      config.newContext().build().get(5, TimeUnit.SECONDS)
+      Thread.sleep(300)
+    then:
+      requests.size() == before
+      config.readiness == Readiness.Ready
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      mode << ['active', 'passive']
+  }
+
+  def "initialised_again: a client evaluated key with an interval of 0 whose one request got a 503 asks once more when initialised again, and not after that (#mode 0)"() {
+    given: "the first request gets a 503"
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      statuses.none = 503
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY + '*client-key')
+      mode == 'active' ? config.restActive(0) : config.restPassive(0)
+      config.init().get(5, TimeUnit.SECONDS)
+      waitFor { requests.size() == 1 }
+      Thread.sleep(300)
+    when: "a context is built, which need not ask"
+      config.newContext().userKey('ling').attr('plan', 'free').build().get(5, TimeUnit.SECONDS)
+      Thread.sleep(300)
+    then:
+      requests.size() == 1
+    when: "FeatureHub is back, and the application initialises again"
+      statuses.remove('none')
+      config.init().get(5, TimeUnit.SECONDS)
+      waitFor { config.readiness == Readiness.Ready }
+    then: "one more request, and its features are read"
+      requests.size() == 2
+      config.newContext().feature('whose').string == 'none'
+    when: "initialised once more, and another context built"
+      config.init().get(5, TimeUnit.SECONDS)
+      config.newContext().build().get(5, TimeUnit.SECONDS)
+      Thread.sleep(300)
+    then: "none"
+      requests.size() == 2
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      mode << ['active', 'passive']
+  }
+
+  def "no_locks: a listener told of ling's features reads a flag once the passive interval has passed, and does not wait for itself"() {
+    given:
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      config.restPassive(Duration.ofSeconds(1))
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      def readMs = null
+      def done = new java.util.concurrent.CountDownLatch(1)
+      config.addReadinessListener({ r ->
+        if (r == Readiness.Ready && readMs == null) {
+          readMs = -1
+          Thread.sleep(1100)
+          def started = System.nanoTime()
+          ctx.feature('whose').string
+          readMs = (System.nanoTime() - started) / 1_000_000
+          done.countDown()
+        }
+      })
+    when:
+      ctx.build().get(5, TimeUnit.SECONDS)
+      done.await(10, TimeUnit.SECONDS)
+      waitFor { requests.size() == 2 }
+    then: "the read made a request, and waited no more than a second"
+      readMs >= 0
+      readMs <= 1000
+      requests.size() == 2
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+  }
+
+  def "a listener told of ling's free features changes ling's own plan to paid once the polling interval has passed (#mode)"() {
+    given:
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      mode == 'passive' ? config.restPassive(Duration.ofSeconds(1)) : config.restActive(Duration.ofSeconds(1))
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      def changedMs = null
+      def done = new java.util.concurrent.CountDownLatch(1)
+      config.addReadinessListener({ r ->
+        if (r == Readiness.Ready && changedMs == null) {
+          changedMs = -1
+          Thread.sleep(1100)
+          def started = System.nanoTime()
+          ctx.attr('plan', 'paid').build().get(5, TimeUnit.SECONDS)
+          changedMs = (System.nanoTime() - started) / 1_000_000
+          done.countDown()
+        }
+      })
+    when:
+      ctx.build().get(5, TimeUnit.SECONDS)
+      done.await(10, TimeUnit.SECONDS)
+      waitFor { ctx.feature('whose').string == 'paid' }
+    then: "it asked for paid, and paid's features are read"
+      changedMs >= 0
+      requests.findAll { it.plan == 'paid' }.size() >= 1
+      requests.find { it.plan == 'paid' }.header == 'plan=paid,userkey=ling'
+      ctx.feature('whose').string == 'paid'
+      config.readiness == Readiness.Ready
+    cleanup:
+      FeatureHubEnvironment.setSource(null)
+    where:
+      mode << ['passive', 'active']
+  }
+
   def "replaced-connection-carries-on: a client evaluated context carries on with a passive connection that replaces the closed one"() {
     given:
       FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
@@ -385,6 +608,35 @@ class ContextChangeRequestsSpec extends Specification {
       FeatureHubEnvironment.setSource(null)
     where:
       transport << ['polling', 'streaming']
+  }
+
+  def "passive-read-as-a-request-ends: flags read without a pause make no request but the first and the plan change's (interval #interval)"() {
+    given: "ling's flags are read on another thread, without a pause, while her requests are made and answered"
+      FeatureHubEnvironment.setSource({ it == 'FEATUREHUB_TEST_POLLING' ? 'true' : null })
+      config = new EdgeFeatureHubConfig("http://127.0.0.1:${server.localPort}", KEY)
+      config.restPassive(interval)
+      delays.free = 200L
+      delays.paid = 200L
+      def ctx = config.newContext().userKey('ling').attr('plan', 'free')
+      def reading = true
+      def reader = Thread.start {
+        while (reading) { ctx.feature('whose').string }
+      }
+    when:
+      ctx.build().get(5, TimeUnit.SECONDS)
+      Thread.sleep(300)
+      ctx.attr('plan', 'paid').build().get(5, TimeUnit.SECONDS)
+      Thread.sleep(500)
+      reading = false
+      reader.join(2000)
+    then: "one request for each, and no other"
+      requests*.plan == ['free', 'paid']
+      ctx.feature('whose').string == 'paid'
+    cleanup:
+      reading = false
+      FeatureHubEnvironment.setSource(null)
+    where:
+      interval << [180, 0]
   }
 
   static void waitFor(Closure<Boolean> condition) {

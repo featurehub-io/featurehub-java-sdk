@@ -85,8 +85,6 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   private final boolean readOnly;
   // read-only mode: the features last read, given again after another store's full set. Guarded by redisLock
   private List<FeatureState> lastRead;
-  // only FeatureHub's features are shared: not those this store loaded, nor another store's (a local YAML file, say)
-  private static final Set<String> STORE_SOURCES = ClientFeatureRepository.STORE_SOURCES;
 
   private final InternalFeatureRepository repository;
   // every Redis operation of this store runs while holding this, so they happen one at a time
@@ -270,6 +268,25 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    * again next time; so does a store that fails, or has lost its features: the repository keeps what it has.
    */
   private void readOnlyRefresh() {
+    heldListeners(this::readOnlyRefreshHeld);
+  }
+
+  /**
+   * Runs what gives the repository features while holding redisLock: a listener told of them (with an executor that
+   * runs listeners on this thread) is told once redisLock is let go, so one that waits for another thread using this
+   * store doesn't wait for good (featurehub-protocol.yaml repository.connection_events.no_locks).
+   */
+  private void heldListeners(@NotNull Runnable underLock) {
+    repository.holdListeners();
+
+    try {
+      underLock.run();
+    } finally {
+      repository.releaseListeners();
+    }
+  }
+
+  private void readOnlyRefreshHeld() {
     try {
       final List<FeatureState> read;
 
@@ -312,6 +329,10 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    * repository. It only reads: if Redis has lost the features, FeatureHub's next update writes them.
    */
   private void refresh(boolean attach) {
+    heldListeners(() -> refreshHeld(attach));
+  }
+
+  private void refreshHeld(boolean attach) {
     boolean firstRead = false;
 
     try {
@@ -435,11 +456,13 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   private void againAfter(@NotNull String source) {
     if (SOURCE.equals(source) || follows(source)) return;
 
-    synchronized (redisLock) {
-      if (lastRead != null) {
-        repository.updateFeatures(lastRead, true, SOURCE);
+    heldListeners(() -> {
+      synchronized (redisLock) {
+        if (lastRead != null) {
+          repository.updateFeatures(lastRead, true, SOURCE);
+        }
       }
-    }
+    });
   }
 
   /**
@@ -642,7 +665,9 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   }
 
   private static boolean follows(@NotNull String source) {
-    return !STORE_SOURCES.contains(source);
+    // only FeatureHub's features are shared: not those this store loaded, nor another store's (a local YAML file, or
+    // the application's own, say: any source ending in -store, feature-store.yaml raw_feature_updates.which_are_stores)
+    return !ClientFeatureRepository.isStoreSource(source);
   }
 
   // by id if there is one: a feature made again with the same key has a new id, and is another feature

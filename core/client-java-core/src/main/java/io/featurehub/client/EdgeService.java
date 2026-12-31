@@ -75,4 +75,14 @@ public interface EdgeService {
    */
   default void contextAttributes(@NotNull Map<String, List<String>> attributes) {
   }
+
+  /**
+   * The application has initialised (the config's init()) with a client evaluated key, the first time or again. This
+   * makes sure the connection has started, as {@link #contextChange(String, String)} with no header does. A polling
+   * client whose requests have all failed, and that has not stopped for good, asks once more: with an interval of 0
+   * nothing else would (featurehub-protocol.yaml polling_transport.context_changed.initialised_again).
+   */
+  default @NotNull Future<Readiness> initialise() {
+    return contextChange(null, "0");
+  }
 }

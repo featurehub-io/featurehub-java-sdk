@@ -30,6 +30,12 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   private final boolean serverEvaluation;
   // a connection has been made: one made after it replaces it (transport.replaced_connection). Guarded by edgeLock
   private boolean edgeMade;
+  // the provider of connections gave none: it is not asked again until another is set. Guarded by edgeLock
+  private boolean gaveNoConnection;
+  // how many connections this thread is making, nested when a provider of connections asks for another. Guarded by
+  // edgeLock
+  private int makingDepth;
+  private static final String NO_CONNECTION = "the EdgeService supplier gave no connection, and is not asked again";
   @NotNull
   private final String edgeUrl;
   @NotNull
@@ -130,6 +136,8 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     if (featuresUrl.trim().isEmpty()) {
       throw new FeatureHubValidationException("the features URL is empty");
     }
+
+    refuseEscapedHostName(featuresUrl);
 
     this.noopMode = false;
     this.readOnly = false;
@@ -275,6 +283,8 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
     if (edgeUrl == null || edgeUrl.trim().isEmpty()) {
       throw new FeatureHubValidationException("the FeatureHub Edge URL is empty");
     }
+
+    refuseEscapedHostName(edgeUrl);
 
     if (apiKeys.stream().anyMatch(k -> k == null || k.trim().isEmpty())) {
       throw new FeatureHubValidationException("the FeatureHub API key is empty");
@@ -513,13 +523,35 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   private Future<ClientContext> startContext() {
     final ClientContext context = newContext();
 
-    return context instanceof ServerEvalFeatureContext ? ((ServerEvalFeatureContext) context).buildBeforeUser() :
+    if (context instanceof ServerEvalFeatureContext) {
+      return ((ServerEvalFeatureContext) context).buildBeforeUser();
+    }
+
+    return context instanceof ClientEvalFeatureContext ? ((ClientEvalFeatureContext) context).initialise() :
       context.build();
   }
 
   @Override
   @NotNull
   public ClientContext newContext() {
+    final InternalFeatureRepository repo = repository;
+
+    if (repo == null) {
+      checkClosed();
+      throw new ConfigurationClosedException();
+    }
+
+    // listeners told as the connection is made are told once edgeLock is let go (connection_events.no_locks)
+    repo.holdListeners();
+
+    try {
+      return contextOn();
+    } finally {
+      repo.releaseListeners();
+    }
+  }
+
+  private @NotNull ClientContext contextOn() {
     synchronized (edgeLock) {
       final EdgeService edge = edge();
 
@@ -536,19 +568,101 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   }
 
   /**
+   * A host name with a % in it is refused, and nothing of it said: it is most likely a mistyped password
+   * (featurehub-protocol.yaml featurehub_edge.request_url.host_name_escapes).
+   */
+  private static void refuseEscapedHostName(@NotNull String url) {
+    if (SafeLog.hostNameHasEscape(url)) {
+      throw new FeatureHubValidationException("the FeatureHub URL is not valid: its host name has a % in it");
+    }
+  }
+
+  /**
    * The edge service, made if there is none yet. Never once closed. One made to replace a closed connection is given
    * the server evaluated context, which carries on with it (featurehub-protocol.yaml transport.replaced_connection
    * .carry_on).
    */
   private @NotNull EdgeService edge() {
+    final InternalFeatureRepository repo = repository;
+
+    if (repo == null) {
+      checkClosed();
+      throw new ConfigurationClosedException();
+    }
+
+    // no listener is called while edgeLock is held: what is told as the connection is made is told after
+    // (featurehub-protocol.yaml repository.connection_events.no_locks)
+    repo.holdListeners();
+
+    try {
+      return makeEdge();
+    } finally {
+      repo.releaseListeners();
+    }
+  }
+
+  private @NotNull EdgeService makeEdge() {
     synchronized (edgeLock) {
       checkClosed();
 
       if (edgeService == null) {
-        edgeService = loadEdgeService(repository).get();
+        // made in place of one in use, or of one still being made on this thread, whose provider of connections asked
+        // for a newer one (repository.connection_events.superseded)
+        final boolean replacing = edgeMade || makingDepth > 0;
 
-        if (edgeMade && serverEvalFeatureContext != null) {
-          serverEvalFeatureContext.connectionReplaced(edgeService);
+        // what the new one reports as it is made (an application's own transport can) is its own, and kept
+        if (replacing) {
+          repository.connectionReplacing();
+        }
+
+        // asked once: a provider that gives nothing is not asked again (transport.replaced_connection.own_transport)
+        if (gaveNoConnection) {
+          throw new FeatureHubValidationException(NO_CONNECTION);
+        }
+
+        final EdgeService made;
+
+        repository.makingConnection();
+        makingDepth++;
+
+        try {
+          made = loadEdgeService(repository).get();
+        } catch (RuntimeException | Error e) {
+          makingDepth--;
+          repository.madeConnection(false);
+          throw e;
+        }
+
+        makingDepth--;
+        // what it reported once a newer one had been made counts only if it is that newer one
+        repository.madeConnection(made != null && (edgeService == null || made == edgeService));
+
+        if (made == null) {
+          gaveNoConnection = true;
+          throw new FeatureHubValidationException(NO_CONNECTION);
+        }
+
+        // a listener told of what it reported as it was made (a 403, say) replaced it meanwhile, on this thread: the
+        // newest is used, and this one closed unless it is the same object (transport.replaced_connection
+        // .starts_afresh). The replacement has done all the rest
+        if (edgeService != null) {
+          if (made != edgeService) {
+            made.close();
+          }
+
+          return edgeService;
+        }
+
+        edgeService = made;
+
+        if (replacing) {
+          // made in place of one that may have stopped for good: it starts afresh, before it is given the context
+          // (featurehub-protocol.yaml transport.replaced_connection.starts_afresh)
+          repository.connectionReplaced();
+
+          if (serverEvalFeatureContext != null) {
+            serverEvalFeatureContext.connectionReplaced(edgeService);
+          }
         }
 
         edgeMade = true;
@@ -730,8 +844,11 @@ public class EdgeFeatureHubConfig implements FeatureHubConfig {
   @Override
   public FeatureHubConfig setEdgeService(@NotNull Supplier<EdgeService> edgeService) {
     if (closed) return this;
-    this.edgeServiceSupplier = edgeService;
-    this.customEdgeService = true;
+    synchronized (edgeLock) {
+      this.edgeServiceSupplier = edgeService;
+      this.customEdgeService = true;
+      this.gaveNoConnection = false;
+    }
     return this;
   }
 

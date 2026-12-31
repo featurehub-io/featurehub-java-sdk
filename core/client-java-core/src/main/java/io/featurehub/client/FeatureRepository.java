@@ -44,13 +44,15 @@ public interface FeatureRepository {
 
   /**
    * @return true once the connection updating this repository has permanently failed (featurehub-protocol.yaml
-   * repository.connection_failed). Before any features readiness is then Failed, after them Stale.
+   * repository.connection_failed). Before any features readiness is then Failed, after them Stale. A connection made
+   * in its place (after closeEdge()) clears it (transport.replaced_connection.starts_afresh).
    */
   boolean isConnectionFailed();
 
   /**
    * @return true once FeatureHub has said the environment is stale and will send no further updates
-   * (featurehub-protocol.yaml repository.environment_stale).
+   * (featurehub-protocol.yaml repository.environment_stale). A connection made in its place (after closeEdge()) clears
+   * it.
    */
   boolean isEnvironmentStale();
 

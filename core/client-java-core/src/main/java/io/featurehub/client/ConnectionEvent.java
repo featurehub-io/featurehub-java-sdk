@@ -2,8 +2,9 @@ package io.featurehub.client;
 
 /**
  * The repository's connection events (featurehub-protocol.yaml repository.connection_events): the only reliable
- * signal that the source of its features has stopped for good. Each is told once, when it first happens, and a
- * listener added later is told at once.
+ * signal that the source of its features has stopped for good. Each is told once for a connection, when it first
+ * happens, and only if it is still true when a listener's turn comes; a listener added later is told at once. A
+ * connection made in place of a stopped one (after closeEdge()) starts afresh, and can have events of its own.
  */
 public enum ConnectionEvent {
   /**

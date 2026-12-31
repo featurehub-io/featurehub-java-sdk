@@ -497,16 +497,18 @@ class RedisSessionStoreSpec extends Specification {
       1 * repo.updateFeatures({ it.collectEntries { f -> [(f.key): f.version] } == [ling: 2L, orm: 2L, "kwong-pastry": 1L] }, "redis-store")
   }
 
-  def "redis-featurehub-only: features another store supplied are not written to Redis"() {
+  def "redis-featurehub-only: features another store supplied are not written to Redis (#source)"() {
     given:
       def s = store()
       inRedis([feature(ormId, "orm", 1)])
     when:
-      s.updateFeatures([feature(lingId, "ling", 0)], "local-yaml-store")
-      s.updateFeature(feature(lingId, "ling", 0), "local-yaml-store")
-      s.deleteFeature(feature(ormId, "orm", 1), "local-session-store")
+      s.updateFeatures([feature(lingId, "ling", 0)], source)
+      s.updateFeature(feature(lingId, "ling", 0), source)
+      s.deleteFeature(feature(ormId, "orm", 1), source == "local-yaml-store" ? "local-session-store" : source)
     then:
       redis.writes == 0
+    where: "the application's own store, kwong-pastry-store, too (feature-store.yaml raw_feature_updates.which_are_stores)"
+      source << ["local-yaml-store", "kwong-pastry-store"]
   }
 
   def "a sha whose features have gone doesn't count as nothing to write"() {
@@ -784,12 +786,18 @@ class RedisSessionStoreSpec extends Specification {
       s.refreshIfChanged()
     then:
       noExceptionThrown()
+      // listeners are held only while it reads (no_locks)
+      _ * repo.holdListeners()
+      _ * repo.releaseListeners()
       0 * repo._
     when: "emptied"
       failing = false
       redis.values.clear()
       s.refreshIfChanged()
     then:
+      // listeners are held only while it reads (no_locks)
+      _ * repo.holdListeners()
+      _ * repo.releaseListeners()
       0 * repo._
     when: "a sha without its features"
       redis.values[shaKey] = 'tofu'

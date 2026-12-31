@@ -11,9 +11,11 @@ import io.featurehub.sse.model.SSEResultState;
 import io.featurehub.strategies.matchers.MatcherRegistry;
 import io.featurehub.strategies.percentage.PercentageMumurCalculator;
 import io.featurehub.client.utils.SafeLog;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -34,8 +36,8 @@ import org.slf4j.LoggerFactory;
 
 public class ClientFeatureRepository implements InternalFeatureRepository {
   /**
-   * The sources of the feature stores (feature-store.yaml raw_feature_updates.sources): every other source, FeatureHub
-   * among them, is the source of the features.
+   * The sources of the SDK's own feature stores (feature-store.yaml raw_feature_updates.sources). Any source whose name
+   * ends in "-store" is a store too, an application's own included: see {@link #isStoreSource(String)}.
    */
   public static final Set<String> STORE_SOURCES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
     "redis-store", "local-yaml-store", "local-session-store", "memcache-store", "snapshot-store")));
@@ -72,6 +74,15 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
   static final String YAML_STORE_SOURCE = "local-yaml-store";
 
+  /**
+   * A source is a store's if its name ends in "-store", an application's own store included (my-cache-store, say).
+   * Every other source is FeatureHub, or stands for it (feature-store.yaml raw_feature_updates.which_are_stores). A
+   * store's features are not FeatureHub's answer, and a copy in it from before a rename does not undo the rename.
+   */
+  public static boolean isStoreSource(@Nullable String source) {
+    return source != null && source.endsWith("-store") && source.length() > "-store".length();
+  }
+
   private static final Logger log = LoggerFactory.getLogger(ClientFeatureRepository.class);
   // feature-key, feature-state
   private final Map<String, FeatureStateBase<?>> features = new ConcurrentHashMap<>();
@@ -80,9 +91,17 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   // has a full set of features ever been received? Guarded by stateLock.
   private volatile boolean hasReceivedInitialState = false;
   private volatile Readiness readiness = Readiness.NotReady;
-  // featurehub-protocol.yaml repository.connection_failed and environment_stale, each set once. Guarded by stateLock.
+  // featurehub-protocol.yaml repository.connection_failed and environment_stale, each set once for a connection, and
+  // cleared when another replaces it (transport.replaced_connection.starts_afresh). Guarded by stateLock.
   private volatile boolean connectionFailed = false;
   private volatile boolean environmentStale = false;
+  // how many connections have replaced the first: a queued connection event about an earlier one is not told
+  // (repository.connection_events.still_true). Guarded by stateLock
+  private volatile long connection;
+  // the connection each flag was set for: a replacement clears only an earlier one's, not what the new one reports
+  // as it is made. Guarded by stateLock
+  private long failedFor;
+  private long staleFor;
   // readiness and the connection flags change together, and their broadcasts must keep the order they happened in
   private final Object stateLock = new Object();
   // updates are applied, and queued for the raw listeners, one at a time: a full set removes the features it lacks,
@@ -105,6 +124,9 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   // features are then ignored
   // (feature-store.yaml yaml.store.after_featurehub). Guarded by applyLock
   private boolean sourceSetEver;
+  // the source (not a store) has sent a full set for the current context on the current connection: the same context
+  // asked for again needs nothing (polling_transport.context_changed.same_context)
+  private volatile boolean sourceAnswered;
   // while applyForContext holds applyLock: what is told to listeners once it is released
   private final ThreadLocal<List<Runnable>> deferred = new ThreadLocal<>();
   private final List<Callback<Readiness>> readinessListeners = new CopyOnWriteArrayList<>();
@@ -119,8 +141,11 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       Collections.synchronizedMap(new LinkedHashMap<>());
   // readiness changes and connection events. Added to while holding stateLock, so they are told in the order they
   // happened
-  /** How long close waits for a listener still being told something. */
-  private static final long CLOSE_WAIT_MS = 2000;
+  /**
+   * How long close waits for a listener still being told something: a second at most, as the listener may be waiting
+   * for the thread that closes (featurehub-protocol.yaml repository.connection_events.no_locks).
+   */
+  private static final long CLOSE_WAIT_MS = 1000;
   private final OrderedTasks notifications = new OrderedTasks(this::execute);
   private final List<Callback<UsageEvent>> usageHandlers = new ArrayList<>();
   @Nullable private volatile Runnable readNotHeldHandler;
@@ -234,6 +259,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     log.trace("received state {} from {}", state, source);
 
     if (state == SSEResultState.FAILURE) {
+      if (supersededReport(source, () -> connectionFailed(source))) {
+        return;
+      }
+
       connectionFailed(source);
     }
   }
@@ -246,11 +275,13 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     final Readiness changedTo;
 
     synchronized (stateLock) {
-      if (connectionFailed) {
+      // once for a connection
+      if (connectionFailed && failedFor == connection) {
         return;
       }
 
       connectionFailed = true;
+      failedFor = connection;
       changedTo = changeReadinessLocked(hasReceivedInitialState ?
         (readiness == Readiness.Ready ? Readiness.Stale : readiness) :
         (readiness == Readiness.NotReady ? Readiness.Failed : readiness));
@@ -265,12 +296,17 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
   @Override
   public void markEnvironmentStale() {
+    if (supersededReport("unknown", this::markEnvironmentStale)) {
+      return;
+    }
+
     synchronized (stateLock) {
-      if (environmentStale) {
+      if (environmentStale && staleFor == connection) {
         return;
       }
 
       environmentStale = true;
+      staleFor = connection;
       // with no features ever received, readiness is unchanged
       queueBroadcastLocked(changeReadinessLocked(readiness == Readiness.Ready ? Readiness.Stale : readiness),
         ConnectionEvent.EnvironmentStale);
@@ -291,6 +327,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
         awaitingContextSet = true;
         // out_of_date_store.context_change: the rule starts again until FeatureHub's set for the new context
         sourceSetForContext = false;
+        sourceAnswered = false;
       }
 
       return contextChanges;
@@ -398,13 +435,15 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     synchronized (stateLock) {
       callback = new Callback<>(connectionEventListeners, listener);
 
-      // a listener added late is told at once, connection failed before environment stale
+      // a listener added late is told at once, connection failed before environment stale, if still true by then
       if (connectionFailed) {
-        notifications.add(() -> tell(listener, ConnectionEvent.ConnectionFailed));
+        final long about = failedFor;
+        notifications.add(() -> tellIfStillTrue(listener, ConnectionEvent.ConnectionFailed, about));
       }
 
       if (environmentStale) {
-        notifications.add(() -> tell(listener, ConnectionEvent.EnvironmentStale));
+        final long about = staleFor;
+        notifications.add(() -> tellIfStillTrue(listener, ConnectionEvent.EnvironmentStale, about));
       }
     }
 
@@ -434,6 +473,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     }
 
     if (unreadableStoreSet(states, source)) {
+      return;
+    }
+
+    if (supersededReport(source, () -> updateFeatures(states, force, source))) {
       return;
     }
 
@@ -493,29 +536,42 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     final Set<String> keys = new HashSet<>();
     final List<io.featurehub.sse.model.FeatureState> valid = new ArrayList<>(states.size());
     // a full set from the source, not a store's, replaces a held feature with its key and another id
-    final boolean fromSource = !STORE_SOURCES.contains(source);
+    final boolean fromSource = !isStoreSource(source);
 
-    final List<io.featurehub.sse.model.FeatureState> chosen = oneForEachKey(states, fromSource);
     // repository.out_of_date_store: the features held that this store's set has an out of date copy of are kept, under
     // their keys, and the set counts as containing them. Another feature the set has under a kept one's new key is
-    // ignored, whatever the versions and order (key_in_use)
+    // ignored, whatever the versions and order (key_in_use). The out of date copies are set aside before one feature
+    // is taken for each key, so one under a key another feature now has is not taken in its place (key_held_twice)
     final Set<UUID> kept = new HashSet<>();
     final Map<String, UUID> keptKeys = new HashMap<>();
+    List<io.featurehub.sse.model.FeatureState> current = states;
 
     if (!fromSource && !force && sourceSetForContext) {
-      for (io.featurehub.sse.model.FeatureState fs : chosen) {
+      current = new ArrayList<>(states.size());
+
+      for (io.featurehub.sse.model.FeatureState fs : states) {
         final FeatureStateBase<?> holder = fs == null ? null : outOfDateCopyOf(fs);
 
-        if (holder != null) {
-          kept.add(fs.getId());
-          keys.add(holder.feature.key);
+        if (holder == null) {
+          current.add(fs);
+          continue;
+        }
 
-          if (!holder.feature.key.equals(fs.getKey())) {
-            keptKeys.put(holder.feature.key, fs.getId());
-          }
+        kept.add(fs.getId());
+        keys.add(holder.feature.key);
+
+        if (!holder.feature.key.equals(fs.getKey())) {
+          keptKeys.put(holder.feature.key, fs.getId());
+        }
+
+        // not applied, but passed on with the rest of the set, as it was before it was set aside
+        if (validFeature(fs, source)) {
+          valid.add(fs);
         }
       }
     }
+
+    final List<io.featurehub.sse.model.FeatureState> chosen = oneForEachKey(current, fromSource);
 
     for (io.featurehub.sse.model.FeatureState fs : chosen) {
       // an invalid feature is not applied, and its key counts as not in the set
@@ -564,6 +620,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
       if (fromSource) {
         sourceSetForContext = true;
+        sourceAnswered = true;
       }
     }
 
@@ -609,7 +666,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private void queueForRawListenersLocked(
       @NotNull Consumer<RawUpdateFeatureListener> update, @NotNull String source) {
     rawUpdateFeatureListeners.forEach((listener, raw) -> {
-      if (!STORE_SOURCES.contains(source)) {
+      if (!isStoreSource(source)) {
         raw.sent++;
       }
 
@@ -628,7 +685,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
    */
   private static boolean unreadableStoreSet(
       @NotNull List<io.featurehub.sse.model.FeatureState> states, @NotNull String source) {
-    if (!STORE_SOURCES.contains(source) || states.isEmpty()) {
+    if (!isStoreSource(source) || states.isEmpty()) {
       return false;
     }
 
@@ -690,8 +747,192 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
   @Override
   public void execute(@NotNull Runnable command) {
+    final List<Runnable> held = heldByThisThread.get();
+
+    // the config is making a connection on this thread, holding its lock: run once it has let go
+    if (held != null) {
+      held.add(command);
+      return;
+    }
+
     if (!executor.isShutdown()) {
       executor.execute(command);
+    }
+  }
+
+  // a connection being made, with what it reported once a newer one had been made
+  private static final class Making {
+    final long connection;
+    final List<Runnable> held = new ArrayList<>();
+
+    Making(long connection) {
+      this.connection = connection;
+    }
+  }
+
+  // the connections this thread is making, innermost first
+  private final ThreadLocal<Deque<Making>> makingOnThisThread = new ThreadLocal<>();
+  // every connection being made, by its number
+  private final Map<Long, Making> beingMade = new ConcurrentHashMap<>();
+  // the connection whose receiver is reporting on this thread (FeatureReceiver), null for none
+  private final ThreadLocal<Long> reportingFor = new ThreadLocal<>();
+
+  @Override
+  public void makingConnection() {
+    final long current;
+
+    synchronized (stateLock) {
+      current = connection;
+    }
+
+    Deque<Making> making = makingOnThisThread.get();
+
+    if (making == null) {
+      making = new ArrayDeque<>();
+      makingOnThisThread.set(making);
+    }
+
+    final Making made = new Making(current);
+    making.push(made);
+    beingMade.put(current, made);
+  }
+
+  @Override
+  public void madeConnection(boolean inUse) {
+    final Deque<Making> making = makingOnThisThread.get();
+
+    if (making == null || making.isEmpty()) {
+      return;
+    }
+
+    final Making made = making.pop();
+
+    if (making.isEmpty()) {
+      makingOnThisThread.remove();
+    }
+
+    final List<Runnable> held;
+
+    synchronized (made) {
+      beingMade.remove(made.connection, made);
+      held = new ArrayList<>(made.held);
+    }
+
+    if (held.isEmpty()) {
+      return;
+    }
+
+    if (inUse) {
+      // the newer connection is this same object: what it reported is its own
+      held.forEach(Runnable::run);
+    } else {
+      log.debug("[featurehub-sdk] ignoring what a connection reported as it was made, as a newer one was made meanwhile");
+    }
+  }
+
+  @Override
+  public @NotNull FeatureReceiver receiverFor(@Nullable String contextHeader) {
+    final long current;
+
+    synchronized (stateLock) {
+      current = connection;
+    }
+
+    return new FeatureReceiver(this, contextHeader, currentContext(contextHeader), current);
+  }
+
+  // a FeatureReceiver taken for the connection numbered forConnection reports: held back if that connection is still
+  // being made and a newer one has been made (repository.connection_events.superseded)
+  void reportFor(long forConnection, @NotNull Runnable report) {
+    if (heldBack(beingMade.get(forConnection), () -> reportFor(forConnection, report))) {
+      return;
+    }
+
+    final Long before = reportingFor.get();
+    reportingFor.set(forConnection);
+
+    try {
+      report.run();
+    } finally {
+      if (before == null) {
+        reportingFor.remove();
+      } else {
+        reportingFor.set(before);
+      }
+    }
+  }
+
+  /**
+   * featurehub-protocol.yaml repository.connection_events.superseded, for a report made to the repository itself: true
+   * if this thread is making a connection, and a newer one has been made meanwhile, so what is reported is the older
+   * one's. If it is making none the report is taken as the current connection's. A report through a FeatureReceiver is
+   * judged by the connection it was taken for ({@link #reportFor}), and a store's is not a connection's.
+   */
+  private boolean supersededReport(@NotNull String source, @NotNull Runnable report) {
+    if (isStoreSource(source) || reportingFor.get() != null) {
+      return false;
+    }
+
+    final Deque<Making> making = makingOnThisThread.get();
+    return heldBack(making == null ? null : making.peek(), report);
+  }
+
+  // true if reporter is still being made, a newer connection has been made, and so report is held back until it is
+  // known whether the older one is the same object as the newer one (see madeConnection)
+  private boolean heldBack(@Nullable Making reporter, @NotNull Runnable report) {
+    if (reporter == null) {
+      return false;
+    }
+
+    synchronized (stateLock) {
+      if (reporter.connection >= connection) {
+        return false;
+      }
+    }
+
+    synchronized (reporter) {
+      // it has been made meanwhile: madeConnection has already decided
+      if (beingMade.get(reporter.connection) != reporter) {
+        return false;
+      }
+
+      reporter.held.add(report);
+    }
+
+    return true;
+  }
+
+  // what this thread runs while it makes a connection, and how deep that goes
+  private final ThreadLocal<List<Runnable>> heldByThisThread = new ThreadLocal<>();
+  private final ThreadLocal<int[]> holdDepth = ThreadLocal.withInitial(() -> new int[1]);
+
+  /**
+   * The config is about to make a connection holding its own lock: what this thread would run meanwhile (listeners,
+   * with an executor that runs them on the caller's thread) waits for {@link #releaseListeners()}, so no listener is
+   * called with that lock held (featurehub-protocol.yaml repository.connection_events.no_locks).
+   */
+  @Override
+  public void holdListeners() {
+    if (holdDepth.get()[0]++ == 0) {
+      heldByThisThread.set(new ArrayList<>());
+    }
+  }
+
+  /** Runs what {@link #holdListeners()} held, once the outermost hold on this thread ends. Hold no lock. */
+  @Override
+  public void releaseListeners() {
+    final int[] depth = holdDepth.get();
+
+    if (depth[0] == 0 || --depth[0] > 0) {
+      return;
+    }
+
+    final List<Runnable> held = heldByThisThread.get();
+    heldByThisThread.remove();
+    holdDepth.remove();
+
+    if (held != null) {
+      held.forEach(this::execute);
     }
   }
 
@@ -763,8 +1004,12 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       callback = new Callback<>(readinessListeners, rl);
       final Callback<Readiness> told = callback;
       final Readiness current = readiness;
-      // let it know what the current state is
-      notifications.add(() -> tellReadiness(told, current));
+      // let it know what the current state is, if it still is when its turn comes: if not, the change is told next
+      notifications.add(() -> {
+        if (readiness == current) {
+          tellReadiness(told, current);
+        }
+      });
     }
 
     notifications.start();
@@ -785,6 +1030,12 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
 
     log.trace("broadcasting readiness {} and connection event {}", changedTo, event);
 
+    final long about = connection;
+
+    // each listener is told, one after another, only if it is still true when its turn comes: one of them may have
+    // replaced the connection, and one told after a connection was replaced, of what was applied before it, is told
+    // nothing the repository no longer is (featurehub-protocol.yaml repository.connection_events.still_true,
+    // transport.replaced_connection.nothing_from_the_old_one). A change that replaced it is told next
     notifications.add(() -> {
       // told only if still true: a listener told after a connection was replaced, of what was applied before it, is
       // told nothing the repository no longer is (featurehub-protocol.yaml
@@ -800,7 +1051,7 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       }
 
       if (event != null) {
-        connectionEventListeners.forEach(cl -> tell(cl.callback, event));
+        connectionEventListeners.forEach(cl -> tellIfStillTrue(cl.callback, event, about));
       }
     });
   }
@@ -808,6 +1059,72 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   private void tellReadiness(@NotNull Callback<Readiness> listener, @NotNull Readiness value) {
     listener.lastTold = value;
     tell(listener.callback, value);
+  }
+
+  private void tellIfStillTrue(@NotNull Consumer<ConnectionEvent> listener, @NotNull ConnectionEvent event,
+                               long about) {
+    // still set, and for the connection it was told about
+    final boolean stillTrue = event == ConnectionEvent.ConnectionFailed ? connectionFailed && failedFor == about :
+      event != ConnectionEvent.EnvironmentStale || (environmentStale && staleFor == about);
+
+    if (stillTrue) {
+      tell(listener, event);
+    }
+  }
+
+  /**
+   * Another connection has been made in place of the last (featurehub-protocol.yaml
+   * transport.replaced_connection.starts_afresh): one that had stopped for good is no longer, so connection_failed and
+   * environment_stale are cleared and Failed becomes NotReady. The features held stay in use, and readiness stays Stale
+   * until the new connection's full set makes it Ready. Connection events queued about the old one are not told.
+   */
+  @Override
+  public void connectionReplaced() {
+    synchronized (stateLock) {
+      // what the new connection reported as it was made is its own, and stays
+      final boolean failedBefore = connectionFailed && failedFor < connection;
+      final boolean staleBefore = environmentStale && staleFor < connection;
+
+      if (failedBefore || staleBefore) {
+        log.debug("[featurehub-sdk] a new connection replaces the one that stopped, so it is no longer stopped");
+        final boolean wasFailed = failedBefore && readiness == Readiness.Failed;
+
+        if (failedBefore) {
+          connectionFailed = false;
+        }
+
+        if (staleBefore) {
+          environmentStale = false;
+        }
+
+        // features a store brought since the connection failed are held: Stale until the new connection's arrive
+        // (featurehub-protocol.yaml transport.replaced_connection.starts_afresh)
+        queueBroadcastLocked(wasFailed ? changeReadinessLocked(hasReceivedInitialState ? Readiness.Stale :
+          Readiness.NotReady) : null, null);
+      }
+    }
+
+    notifications.start();
+  }
+
+  /**
+   * A connection is about to be made in place of the last: what it reports from now on, as it is made too, is its own,
+   * and {@link #connectionReplaced()} leaves it set. Connection events queued about the old one are not told once it
+   * has been replaced.
+   */
+  @Override
+  public void connectionReplacing() {
+    synchronized (stateLock) {
+      connection++;
+    }
+
+    // the new connection has answered nothing yet
+    sourceAnswered = false;
+  }
+
+  @Override
+  public boolean sourceAnsweredContext() {
+    return sourceAnswered;
   }
 
   // a listener that throws is logged, and the others are still told
@@ -824,6 +1141,10 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   public void deleteFeature(
       @NotNull io.featurehub.sse.model.FeatureState readValue, @NotNull String source) {
     log.trace("received delete feature {} from {}", SafeLog.key(readValue.getKey()), source);
+
+    if (supersededReport(source, () -> deleteFeature(readValue, source))) {
+      return;
+    }
 
     // only one of them is needed
     if (readValue.getKey() == null && readValue.getId() == null) {
@@ -920,12 +1241,16 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
       return false;
     }
 
+    if (supersededReport(source, () -> updateFeature(featureState, force, source))) {
+      return false;
+    }
+
     final boolean changed;
 
     synchronized (applyLock) {
       // until the new context's full set, the previous context's features are served (update_rule_new_context.until_then)
       changed = !(awaitingContextSet && hasReceivedInitialState)
-        && !(!force && sourceSetForContext && STORE_SOURCES.contains(source) && outOfDateCopyOf(featureState) != null)
+        && !(!force && sourceSetForContext && isStoreSource(source) && outOfDateCopyOf(featureState) != null)
         && updateFeatureInternal(featureState, force, false, source);
       queueForRawListenersLocked(l -> l.updateFeature(featureState, source), source);
     }
@@ -1070,8 +1395,9 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
   }
 
   /**
-   * repository.out_of_date_store: a store's feature whose id is held at the same version with another key or type,
-   * once FeatureHub has sent a full set for the current context. Must hold applyLock.
+   * repository.out_of_date_store: a store's feature whose id is held with another key at the version held or a lower
+   * one (key_in_use), or at the same version with another type, once FeatureHub has sent a full set for the current
+   * context. Must hold applyLock.
    *
    * @return the holder of the feature it is an out of date copy of, or null
    */
@@ -1083,11 +1409,15 @@ public class ClientFeatureRepository implements InternalFeatureRepository {
     final FeatureStateBase<?> holder = featuresById.get(fs.getId());
     final io.featurehub.sse.model.FeatureState held = holder == null ? null : holder.feature.fs;
 
-    if (held == null || versionOf(held) != versionOf(fs)) {
+    if (held == null) {
       return null;
     }
 
-    return !holder.feature.key.equals(fs.getKey()) || held.getType() != fs.getType() ? holder : null;
+    if (!holder.feature.key.equals(fs.getKey())) {
+      return versionOf(fs) <= versionOf(held) ? holder : null;
+    }
+
+    return versionOf(held) == versionOf(fs) && held.getType() != fs.getType() ? holder : null;
   }
 
   private static long versionOf(@NotNull io.featurehub.sse.model.FeatureState fs) {

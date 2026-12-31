@@ -20,7 +20,8 @@ public enum Readiness {
    */
   Stale,
   /**
-   * Final: the connection failed before any features were received.
+   * The connection failed before any features were received. Final for that connection: one made in its place (after
+   * closeEdge()) takes it back to NotReady.
    */
   Failed;
 

@@ -190,7 +190,9 @@ public interface FeatureHubConfig {
 
   /**
    * Listens for the connection stopping for good: the connection failing, or the environment going stale. Each is
-   * told once; a listener added after one has happened is told at once. See
+   * told once for each connection, and only if it is still true when its turn comes; a listener added after one has
+   * happened is told at once. A connection made in place of a stopped one (after closeEdge()) is not stopped, and can
+   * have events of its own. See
    * {@link FeatureRepository#addConnectionEventListener(Consumer)}.
    */
   @NotNull RepositoryEventHandler addConnectionEventListener(@NotNull Consumer<ConnectionEvent> listener);
