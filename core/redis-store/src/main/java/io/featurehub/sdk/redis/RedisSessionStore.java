@@ -18,6 +18,7 @@ import redis.clients.jedis.UnifiedJedis;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -362,7 +363,9 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    */
   private @Nullable List<FeatureState> toLoad(@NotNull List<FeatureState> read, boolean attach, long sent) {
     synchronized (stateLock) {
-      final List<FeatureState> features = withoutUnremoved(read);
+      // a stored copy at the version FeatureHub sent may be from before a rename, a change of lock, type, value or
+      // strategies: FeatureHub's copy is kept (feature-store.yaml redis_store.refresh_keeps_renames)
+      final List<FeatureState> features = asSent(withoutUnremoved(read));
 
       // what Redis has, as it is or newer, need no longer be kept
       unwritten.removeIf(u -> features.stream().anyMatch(f -> sameVersionOrNewer(f, u)));
@@ -447,7 +450,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    * added since this one last read is not among them, so it is kept).
    */
   @Override
-  public void updateFeatures(@NotNull List<FeatureState> features, @NotNull String source) {
+  public void updateFeatures(@NotNull List<FeatureState> sent, @NotNull String source) {
     if (readOnly) {
       againAfter(source);
       return;
@@ -455,13 +458,18 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
 
     if (!follows(source)) return;
 
+    final List<FeatureState> features;
     final Set<Object> incoming = new HashSet<>();
-    features.forEach(f -> incoming.add(identity(f)));
     // what FeatureHub had sent that this set leaves out, at the version it was sent: if the removal is given up, a
     // stored copy of that version must not come back
     final List<FeatureState> left = new ArrayList<>();
 
     synchronized (stateLock) {
+      // the repository keeps a newer version it holds, so the store does too: in what it knows and what it writes
+      // (feature-store.yaml redis_store.on_update.full_set_with_older)
+      features = withNewer(sent);
+      features.forEach(f -> incoming.add(identity(f)));
+
       if (known != null) {
         known.stream().filter(k -> !incoming.contains(identity(k))).forEach(left::add);
       }
@@ -655,6 +663,55 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   private static @NotNull List<FeatureState> without(@NotNull List<FeatureState> features, @NotNull FeatureState gone) {
     final List<FeatureState> result = new ArrayList<>(features);
     result.removeIf(f -> same(f, gone));
+    return result;
+  }
+
+  /**
+   * The full set, with each feature this process holds at a newer version (known, or not yet written) in place of the
+   * set's, if it has the same id and key. One whose key differs has been renamed, and the set's is used. Must hold
+   * stateLock.
+   */
+  private @NotNull List<FeatureState> withNewer(@NotNull List<FeatureState> set) {
+    final List<FeatureState> held = new ArrayList<>(unwritten);
+
+    if (known != null) {
+      held.addAll(known);
+    }
+
+    final List<FeatureState> result = new ArrayList<>(set.size());
+
+    for (FeatureState f : set) {
+      FeatureState newest = f;
+
+      for (FeatureState h : held) {
+        if (identity(h).equals(identity(f)) && Objects.equals(h.getKey(), f.getKey())
+            && versionOf(h) > versionOf(newest)) {
+          newest = h;
+        }
+      }
+
+      result.add(newest);
+    }
+
+    return result;
+  }
+
+  /** The stored features, with FeatureHub's copy of each at the same version in place of the stored one. Must hold stateLock. */
+  private @NotNull List<FeatureState> asSent(@NotNull List<FeatureState> stored) {
+    if (known == null) {
+      return stored;
+    }
+
+    final Map<Object, FeatureState> sent = new HashMap<>();
+    known.forEach(k -> sent.put(identity(k), k));
+
+    final List<FeatureState> result = new ArrayList<>(stored.size());
+
+    for (FeatureState s : stored) {
+      final FeatureState k = sent.get(identity(s));
+      result.add(k != null && versionOf(k) == versionOf(s) ? k : s);
+    }
+
     return result;
   }
 

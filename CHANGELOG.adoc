@@ -51,6 +51,10 @@ Changed behaviour:
   write removes it.
 - `RedisSessionStore` writes FeatureHub's updates on a thread of its own, in order, so retrying a write while Redis is
   down no longer holds the repository's thread.
+- `RedisSessionStore`: a refresh after another instance writes keeps each feature as FeatureHub sent it when the stored
+  copy has the same version, so the stored copy no longer undoes a change of lock, value, strategies, type or key. A
+  full set with an older version of a feature than this instance holds keeps the newer one, as the repository does,
+  and writes it.
 - `init(timeout, unit)` throws a `FeatureHubValidationException` for a configuration mistake, rather than logging it
   and leaving a config that is never ready.
 - A feature deleted and made again with the same key (a new id, and a lower version) replaces the old one when

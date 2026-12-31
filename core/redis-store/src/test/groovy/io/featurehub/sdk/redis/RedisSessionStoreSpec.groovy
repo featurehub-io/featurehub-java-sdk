@@ -4,6 +4,7 @@ import io.featurehub.client.FeatureHubConfig
 import io.featurehub.client.FeatureSetSha
 import io.featurehub.client.InternalFeatureRepository
 import io.featurehub.javascript.Jackson2ObjectMapper
+import io.featurehub.sse.model.FeatureRolloutStrategy
 import io.featurehub.sse.model.FeatureState
 import io.featurehub.sse.model.FeatureValueType
 import spock.lang.Specification
@@ -103,6 +104,11 @@ class RedisSessionStoreSpec extends Specification {
 
   private List<FeatureState> stored() {
     mapper.readFeatureStates(redis.values[dataKey])
+  }
+
+  // what a store could undo, compared as JSON reads it back
+  private static List<Object> fields(FeatureState f) {
+    [f.key, f.l, f.type, f.value?.toString(), f.strategies?.collect { it.id }]
   }
 
   private Map<String, Long> storedVersions() {
@@ -495,6 +501,68 @@ class RedisSessionStoreSpec extends Specification {
       s.refreshIfChanged()
     then: "the refresh keeps orm:2, which could not be written"
       1 * repo.updateFeatures({ it.collectEntries { f -> [(f.key): f.version] } == [ling: 2L, orm: 2L, "kwong-pastry": 1L] }, "redis-store")
+  }
+
+  def "redis-refresh-keeps-renames: a refresh keeps ling as FeatureHub sent it when the stored copy has the same version (#what)"() {
+    given: "Redis has ling at version 1, and FeatureHub sends it at version 1 with a different #what"
+      def redisCopy = feature(lingId, "ling", 1, "kwong pastry")
+      def sent = change(feature(lingId, "ling", 1, "kwong pastry"))
+      inRedis([redisCopy])
+      def s = store()
+      s.updateFeatures([sent], "featurehub-edge")
+      List<FeatureState> loaded = null
+    when: "another process adds orm, and a refresh runs"
+      inRedis([redisCopy, feature(ormId, "orm", 1)])
+      s.refreshIfChanged()
+    then: "the repository is given orm, and ling as it was sent"
+      1 * repo.updateFeatures(_, "redis-store") >> { args -> loaded = args[0] }
+      loaded.find { it.id == ormId }.version == 1L
+      fields(loaded.find { it.id == lingId }) == fields(sent)
+    when: "Redis is emptied, and orm changes"
+      redis.values.clear()
+      s.updateFeature(feature(ormId, "orm", 2), "featurehub-edge")
+    then: "ling is written as it was sent"
+      fields(stored().find { it.id == lingId }) == fields(sent)
+    where:
+      what         | change
+      "lock"       | { FeatureState f -> f.l(true) }
+      "value"      | { FeatureState f -> f.value("chago") }
+      "type"       | { FeatureState f -> f.type(FeatureValueType.NUMBER).value(3) }
+      "key"        | { FeatureState f -> f.key("lingling") }
+      "strategy"   | { FeatureState f -> f.strategies([new FeatureRolloutStrategy().id("isaan").value("char-siu")]) }
+  }
+
+  def "redis-older-set-keeps-newer: a full set with an older ling keeps the newer one this process has (#redisHas)"() {
+    given: "ling at version 5 could not be written"
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+      redis.otherProcess = { true }
+      s.updateFeature(feature(lingId, "ling", 5), "featurehub-edge")
+      redis.otherProcess = { false }
+      if (redisHas == "nothing") redis.values.clear()
+    when: "a full set has it at version 1"
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    then: "Redis has version 5"
+      storedVersions() == [ling: 5L, orm: 1L]
+    when: "Redis is emptied, and orm changes"
+      redis.values.clear()
+      s.updateFeature(feature(ormId, "orm", 2), "featurehub-edge")
+    then: "version 5 is still what this process holds"
+      storedVersions() == [ling: 5L, orm: 2L]
+    where:
+      redisHas << ["the set", "nothing"]
+  }
+
+  def "redis-older-set-keeps-newer: a full set with ling at an older version under another key has been renamed, and is used"() {
+    given:
+      def s = store()
+      s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+      s.updateFeature(feature(lingId, "ling", 5), "featurehub-edge")
+      redis.values.clear()
+    when:
+      s.updateFeatures([feature(lingId, "lingling", 1)], "featurehub-edge")
+    then:
+      stored()*.key == ["lingling"]
   }
 
   def "redis-featurehub-only: features another store supplied are not written to Redis"() {
