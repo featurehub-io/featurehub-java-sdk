@@ -18,6 +18,7 @@ import redis.clients.jedis.UnifiedJedis;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -118,6 +119,16 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
   private boolean refreshAfterWrite;
   // Redis has been read at least once. Guarded by redisLock
   private boolean readOnce;
+  // a read has found features in Redis, one made by a write that then failed included: this process may have seen one
+  // that has since been deleted, so it never fills an empty Redis on its own (feature-store.yaml
+  // redis_store.attach.on_error.never_filled). Guarded by redisLock
+  private boolean seenFeatures;
+  // what a write that was then given up read in Redis, until a read or write succeeds: if Redis is emptied meanwhile,
+  // it is written back with what is newer from FeatureHub, not older versions (never_filled). Guarded by redisLock
+  private List<FeatureState> seenByFailedWrite;
+  // the copy of each feature FeatureHub last sent, in a full set or alone: a stored copy at the same version is replaced
+  // by it (feature-store.yaml redis_store.refresh_keeps_renames). Guarded by stateLock
+  private final Map<Object, FeatureState> sentCopies = new HashMap<>();
 
   private final ScheduledExecutorService scheduler;
   // where FeatureHub's updates are written, null when it follows none
@@ -313,6 +324,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    */
   private void refresh(boolean attach) {
     boolean firstRead = false;
+    boolean neverFilled = false;
 
     try {
       synchronized (redisLock) {
@@ -324,6 +336,8 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
         }
 
         if (sha == null || (!attach && sha.equals(lastSha))) {
+          // Redis holds nothing, and this process has never read features there nor written any
+          neverFilled = sha == null && !attach && lastFeatures == null && !seenFeatures;
           return;
         }
 
@@ -335,6 +349,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
         }
 
         lastFeatures = read;
+        seenByFailedWrite = null;
         log.debug("[featurehub-sdk] read {} feature(s) from Redis key '{}'", read.size(), dataKey);
 
         // the repository applies nothing from FeatureHub between this being decided and the features being applied
@@ -349,6 +364,8 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     } finally {
       if (firstRead) {
         writeKept();
+      } else if (neverFilled) {
+        writeNeverFilled();
       }
     }
   }
@@ -362,7 +379,9 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    */
   private @Nullable List<FeatureState> toLoad(@NotNull List<FeatureState> read, boolean attach, long sent) {
     synchronized (stateLock) {
-      final List<FeatureState> features = withoutUnremoved(read);
+      // a stored copy at the version FeatureHub sent may be from before a rename, a change of lock, type, value or
+      // strategies: FeatureHub's copy is kept (feature-store.yaml redis_store.refresh_keeps_renames)
+      final List<FeatureState> features = asSent(withoutUnremoved(read));
 
       // what Redis has, as it is or newer, need no longer be kept
       unwritten.removeIf(u -> features.stream().anyMatch(f -> sameVersionOrNewer(f, u)));
@@ -425,6 +444,39 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     });
   }
 
+  /**
+   * feature-store.yaml redis_store.attach.on_error.never_filled: Redis was empty when first read, and the write of
+   * FeatureHub's set that came later was given up. Each refresh that finds it still empty writes the features as they
+   * are by then, until that works, so a process that only reads the store has some. An ordinary write, removing
+   * nothing: what another process stores first is merged, and once one has, this no longer applies. Nothing is written
+   * with only single features, nor while an update is waiting to be written, as that writes the whole set.
+   */
+  private void writeNeverFilled() {
+    final List<FeatureState> features;
+
+    synchronized (stateLock) {
+      if (known == null || pending > 0) {
+        return;
+      }
+
+      features = new ArrayList<>(known);
+      pending++;
+    }
+
+    inOrder(() -> {
+      synchronized (redisLock) {
+        // read there, or written, meanwhile
+        if (lastFeatures != null || seenFeatures) {
+          return;
+        }
+
+        if (!write(features, base -> Collections.emptySet(), new ArrayList<>())) {
+          keepUnwritten(features);
+        }
+      }
+    });
+  }
+
   // --- RawUpdateFeatureListener ---
 
   /**
@@ -447,7 +499,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
    * added since this one last read is not among them, so it is kept).
    */
   @Override
-  public void updateFeatures(@NotNull List<FeatureState> features, @NotNull String source) {
+  public void updateFeatures(@NotNull List<FeatureState> sent, @NotNull String source) {
     if (readOnly) {
       againAfter(source);
       return;
@@ -455,18 +507,25 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
 
     if (!follows(source)) return;
 
+    final List<FeatureState> features;
     final Set<Object> incoming = new HashSet<>();
-    features.forEach(f -> incoming.add(identity(f)));
     // what FeatureHub had sent that this set leaves out, at the version it was sent: if the removal is given up, a
     // stored copy of that version must not come back
     final List<FeatureState> left = new ArrayList<>();
 
     synchronized (stateLock) {
+      // the repository keeps a newer version it holds, so the store does too: in what it knows and what it writes
+      // (feature-store.yaml redis_store.on_update.full_set_with_older)
+      features = withNewer(sent);
+      features.forEach(f -> incoming.add(identity(f)));
+
       if (known != null) {
         known.stream().filter(k -> !incoming.contains(identity(k))).forEach(left::add);
       }
 
       known = new ArrayList<>(features);
+      sentCopies.clear();
+      sent.forEach(f -> sentCopies.put(identity(f), f));
       unwritten = new ArrayList<>();
       unremoved.removeIf(u -> features.stream().anyMatch(f -> same(f, u)));
       heard++;
@@ -503,8 +562,15 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     if (readOnly || !follows(source)) return;
 
     synchronized (stateLock) {
+      final FeatureState before = sentCopies.get(identity(feature));
+      if (before == null || versionOf(feature) >= versionOf(before)) {
+        sentCopies.put(identity(feature), feature);
+      }
+
       if (known != null) {
-        known = merge(Collections.singletonList(feature), known, Collections.emptySet());
+        // FeatureHub's copy, at the same version too: the known one may be from before a rename
+        known = merge(Collections.singletonList(feature), without(known, feature, versionOf(feature)),
+          Collections.emptySet());
       }
       unremoved.removeIf(u -> same(feature, u));
       heard++;
@@ -536,6 +602,7 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
         known.stream().filter(k -> same(k, feature)).forEach(seen::add);
         known = without(known, feature);
       }
+      sentCopies.values().removeIf(f -> same(f, feature));
       unwritten = without(unwritten, feature);
       heard++;
       pending++;
@@ -550,6 +617,11 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
 
         if (lastFeatures != null) {
           lastFeatures.stream().filter(l -> same(l, feature)).forEach(seen::add);
+        }
+
+        if (seenByFailedWrite != null) {
+          seenByFailedWrite.stream().filter(l -> same(l, feature)).forEach(seen::add);
+          seenByFailedWrite = without(seenByFailedWrite, feature);
         }
 
         final boolean done = write(Collections.emptyList(), base -> {
@@ -658,6 +730,67 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     return result;
   }
 
+  // without the copy of that feature at that version or older
+  private static @NotNull List<FeatureState> without(@NotNull List<FeatureState> features, @NotNull FeatureState gone,
+                                                     long upTo) {
+    final List<FeatureState> result = new ArrayList<>(features);
+    result.removeIf(f -> identity(f).equals(identity(gone)) && versionOf(f) <= upTo);
+    return result;
+  }
+
+  /**
+   * The full set, with each feature this process holds at a newer version (known, or not yet written) in place of the
+   * set's, if it has the same id and key. One whose key differs has been renamed, and the set's is used. Must hold
+   * stateLock.
+   */
+  private @NotNull List<FeatureState> withNewer(@NotNull List<FeatureState> set) {
+    final List<FeatureState> held = new ArrayList<>(unwritten);
+
+    if (known != null) {
+      held.addAll(known);
+    }
+
+    final List<FeatureState> result = new ArrayList<>(set.size());
+
+    for (FeatureState f : set) {
+      FeatureState newest = f;
+
+      for (FeatureState h : held) {
+        if (identity(h).equals(identity(f)) && Objects.equals(h.getKey(), f.getKey())
+            && versionOf(h) > versionOf(newest)) {
+          newest = h;
+        }
+      }
+
+      result.add(newest);
+    }
+
+    return result;
+  }
+
+  /**
+   * The stored features, with FeatureHub's copy of each at the same version in place of the stored one: the one it
+   * last sent, in a full set or alone, or else the known one. Must hold stateLock.
+   */
+  private @NotNull List<FeatureState> asSent(@NotNull List<FeatureState> stored) {
+    final Map<Object, FeatureState> held = new HashMap<>();
+
+    if (known != null) {
+      known.forEach(k -> held.put(identity(k), k));
+    }
+
+    final List<FeatureState> result = new ArrayList<>(stored.size());
+
+    for (FeatureState s : stored) {
+      final FeatureState sent = sentCopies.get(identity(s));
+      final FeatureState k = held.get(identity(s));
+      result.add(sent != null && versionOf(sent) == versionOf(s) ? sent
+        : k != null && versionOf(k) == versionOf(s) ? k : s);
+    }
+
+    return result;
+  }
+
   private static boolean sameVersionOrNewer(@NotNull FeatureState f, @NotNull FeatureState than) {
     return identity(f).equals(identity(than)) && versionOf(f) >= versionOf(than);
   }
@@ -710,13 +843,19 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
           written[1] = null;
           final String currentSha = current[1];
           final List<FeatureState> held = currentSha == null ? null : parseFeatures(current[0], repository);
+
+          if (held != null) {
+            seenFeatures = true;
+            seenByFailedWrite = held;
+          }
+
           final List<FeatureState> stored;
           final List<FeatureState> base;
 
           synchronized (stateLock) {
             // what could not be removed before is left out, which removes it
             stored = held == null ? null : withoutUnremoved(held);
-            base = stored != null ? stored : (known != null ? known : lastFeatures);
+            base = stored != null ? stored : (known != null ? withSeen(known) : lastFeatures);
           }
 
           if (base == null) {
@@ -798,6 +937,12 @@ public class RedisSessionStore implements RawUpdateFeatureListener {
     }
 
     lastFeatures = features;
+    seenByFailedWrite = null;
+  }
+
+  // holding redisLock and stateLock: what a failed write saw in Redis, with what is newer from FeatureHub
+  private @NotNull List<FeatureState> withSeen(@NotNull List<FeatureState> features) {
+    return seenByFailedWrite == null ? features : merge(features, seenByFailedWrite, Collections.emptySet());
   }
 
   /**

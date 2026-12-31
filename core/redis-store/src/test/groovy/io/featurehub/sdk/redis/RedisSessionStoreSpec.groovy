@@ -4,6 +4,7 @@ import io.featurehub.client.FeatureHubConfig
 import io.featurehub.client.FeatureSetSha
 import io.featurehub.client.InternalFeatureRepository
 import io.featurehub.javascript.Jackson2ObjectMapper
+import io.featurehub.sse.model.FeatureRolloutStrategy
 import io.featurehub.sse.model.FeatureState
 import io.featurehub.sse.model.FeatureValueType
 import spock.lang.Specification
@@ -103,6 +104,11 @@ class RedisSessionStoreSpec extends Specification {
 
   private List<FeatureState> stored() {
     mapper.readFeatureStates(redis.values[dataKey])
+  }
+
+  // what a store could undo, compared as JSON reads it back
+  private static List<Object> fields(FeatureState f) {
+    [f.key, f.l, f.type, f.value?.toString(), f.strategies?.collect { it.id }]
   }
 
   private Map<String, Long> storedVersions() {
@@ -495,6 +501,68 @@ class RedisSessionStoreSpec extends Specification {
       s.refreshIfChanged()
     then: "the refresh keeps orm:2, which could not be written"
       1 * repo.updateFeatures({ it.collectEntries { f -> [(f.key): f.version] } == [ling: 2L, orm: 2L, "kwong-pastry": 1L] }, "redis-store")
+  }
+
+  def "redis-refresh-keeps-renames: a refresh keeps ling as FeatureHub sent it when the stored copy has the same version (#what)"() {
+    given: "Redis has ling at version 1, and FeatureHub sends it at version 1 with a different #what"
+      def redisCopy = feature(lingId, "ling", 1, "kwong pastry")
+      def sent = change(feature(lingId, "ling", 1, "kwong pastry"))
+      inRedis([redisCopy])
+      def s = store()
+      s.updateFeatures([sent], "featurehub-edge")
+      List<FeatureState> loaded = null
+    when: "another process adds orm, and a refresh runs"
+      inRedis([redisCopy, feature(ormId, "orm", 1)])
+      s.refreshIfChanged()
+    then: "the repository is given orm, and ling as it was sent"
+      1 * repo.updateFeatures(_, "redis-store") >> { args -> loaded = args[0] }
+      loaded.find { it.id == ormId }.version == 1L
+      fields(loaded.find { it.id == lingId }) == fields(sent)
+    when: "Redis is emptied, and orm changes"
+      redis.values.clear()
+      s.updateFeature(feature(ormId, "orm", 2), "featurehub-edge")
+    then: "ling is written as it was sent"
+      fields(stored().find { it.id == lingId }) == fields(sent)
+    where:
+      what         | change
+      "lock"       | { FeatureState f -> f.l(true) }
+      "value"      | { FeatureState f -> f.value("chago") }
+      "type"       | { FeatureState f -> f.type(FeatureValueType.NUMBER).value(3) }
+      "key"        | { FeatureState f -> f.key("lingling") }
+      "strategy"   | { FeatureState f -> f.strategies([new FeatureRolloutStrategy().id("isaan").value("char-siu")]) }
+  }
+
+  def "redis-older-set-keeps-newer: a full set with an older ling keeps the newer one this process has (#redisHas)"() {
+    given: "ling at version 5 could not be written"
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+      redis.otherProcess = { true }
+      s.updateFeature(feature(lingId, "ling", 5), "featurehub-edge")
+      redis.otherProcess = { false }
+      if (redisHas == "nothing") redis.values.clear()
+    when: "a full set has it at version 1"
+      s.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    then: "Redis has version 5"
+      storedVersions() == [ling: 5L, orm: 1L]
+    when: "Redis is emptied, and orm changes"
+      redis.values.clear()
+      s.updateFeature(feature(ormId, "orm", 2), "featurehub-edge")
+    then: "version 5 is still what this process holds"
+      storedVersions() == [ling: 5L, orm: 2L]
+    where:
+      redisHas << ["the set", "nothing"]
+  }
+
+  def "redis-older-set-keeps-newer: a full set with ling at an older version under another key has been renamed, and is used"() {
+    given:
+      def s = store()
+      s.updateFeatures([feature(lingId, "ling", 1)], "featurehub-edge")
+      s.updateFeature(feature(lingId, "ling", 5), "featurehub-edge")
+      redis.values.clear()
+    when:
+      s.updateFeatures([feature(lingId, "lingling", 1)], "featurehub-edge")
+    then:
+      stored()*.key == ["lingling"]
   }
 
   def "redis-featurehub-only: features another store supplied are not written to Redis"() {
@@ -947,5 +1015,244 @@ class RedisSessionStoreSpec extends Specification {
       s.refreshIfChanged()
     then:
       redis.writes == 0
+  }
+
+  def "store-never-filled: Redis was empty, and FeatureHub's set could not be written: each refresh writes it as it is by then, until that works"() {
+    given: "Redis is empty when the store attaches, and FeatureHub's set cannot be written"
+      captureListener()
+      def down = true
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    when: "a refresh while writing still fails, and a newer ling and orm's deletion are given up too"
+      s.refreshIfChanged()
+      registered.updateFeature(feature(lingId, "ling", 2), "featurehub-edge")
+      registered.deleteFeature(feature(ormId, "orm", 2), "featurehub-edge")
+    then:
+      redis.writes == 0
+      redis.values[dataKey] == null
+    when: "writing works again"
+      down = false
+      s.refreshIfChanged()
+    then: "the set is written as it is by then"
+      storedVersions() == [ling: 2L]
+      redis.writes == 1
+    when: "Redis is emptied after that"
+      redis.values.clear()
+      s.refreshIfChanged()
+    then: "a refresh writes nothing"
+      redis.writes == 1
+      redis.values[dataKey] == null
+  }
+
+  def "store-never-filled: another process stores its features first: they are loaded, nothing is written, and nothing is removed"() {
+    given:
+      captureListener()
+      def down = true
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+      List<FeatureState> loaded = null
+    when: "another process stores a newer ling and kwong-pastry, without orm, before the refresh"
+      down = false
+      inRedis([feature(lingId, "ling", 3), feature(pastryId, "kwong-pastry", 1)])
+      def before = redis.values[dataKey]
+      s.refreshIfChanged()
+    then: "the store is unchanged, and the repository has the newer ling, kwong-pastry and still orm"
+      1 * repo.updateFeatures(_, "redis-store") >> { args -> loaded = args[0] }
+      redis.writes == 0
+      redis.values[dataKey] == before
+      loaded.collectEntries { [(it.key): it.version] } == [ling: 3L, "kwong-pastry": 1L, orm: 1L]
+    when: "Redis is emptied, and a refresh runs"
+      redis.values.clear()
+      s.refreshIfChanged()
+    then:
+      redis.writes == 0
+  }
+
+  def "store-never-filled: with only a single feature from FeatureHub nothing is written"() {
+    given:
+      captureListener()
+      def s = store()
+    when:
+      registered.updateFeature(feature(lingId, "ling", 1), "featurehub-edge")
+      s.refreshIfChanged()
+    then:
+      redis.writes == 0
+  }
+
+  def "store-never-filled: a write that read another process's features and then failed counts as having seen features there"() {
+    given: "Redis is empty when the store attaches"
+      captureListener()
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+    when: "another process stores tofu, and FeatureHub's set is written after reading it, and fails"
+      inRedis([feature(pastryId, "tofu", 1)])
+      redis.otherProcess = { throw new RuntimeException("connection refused") }
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    then:
+      redis.writes == 0
+    when: "the store is emptied, writing works again, and a refresh runs"
+      redis.values.clear()
+      redis.otherProcess = { false }
+      s.refreshIfChanged()
+    then: "nothing is written: features have been seen there, and one may have been deleted"
+      redis.writes == 0
+      redis.values[dataKey] == null
+  }
+
+  def "store-first-write-keeps-others: the first write was given up, and another process then stored ling, orm and tofu: all three are kept (#firstRead)"() {
+    given: "Redis is empty, and FeatureHub's set of ling and orm cannot be written"
+      captureListener()
+      def down = true
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
+      if (firstRead == "the first read fails") redis.onGet = { key -> if (down) throw new RuntimeException("connection refused") }
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+      List<FeatureState> loaded = null
+    when: "another process stores ling, orm and tofu, and Redis works again"
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1), feature(pastryId, "tofu", 1)])
+      down = false
+      s.refreshIfChanged()
+    then: "the store has all three, and the repository is given tofu"
+      (1.._) * repo.updateFeatures(_, "redis-store") >> { args -> loaded = args[0] }
+      storedVersions() == [ling: 1L, orm: 1L, tofu: 1L]
+      loaded.collect { it.key }.sort() == ["ling", "orm", "tofu"]
+    where:
+      firstRead << ["the first read finds nothing", "the first read fails"]
+  }
+
+  def "store-first-write-keeps-others: another process stores tofu alone between two attempts of the first write: all three are kept"() {
+    given: "Redis is empty"
+      captureListener()
+      store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(3).build())
+      def attempts = 0
+      redis.otherProcess = {
+        if (attempts++ == 0) { inRedis([feature(pastryId, "tofu", 1)]); throw new RuntimeException("connection refused") }
+        false
+      }
+    when:
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    then:
+      storedVersions() == [ling: 1L, orm: 1L, tofu: 1L]
+  }
+
+  def "redis-refresh-keeps-renames: ling renamed to lingling as a single feature, before any full set, stays renamed after a refresh"() {
+    given: "Redis has ling at version 1, and FeatureHub sends it alone at version 1 as lingling"
+      captureListener()
+      inRedis([feature(lingId, "ling", 1, "kwong pastry")])
+      def s = store()
+      registered.updateFeature(feature(lingId, "lingling", 1, "kwong pastry"), "featurehub-edge")
+      List<FeatureState> loaded = null
+    when: "another process writes a newer orm, and a refresh runs"
+      inRedis([feature(lingId, "ling", 1, "kwong pastry"), feature(ormId, "orm", 2)])
+      s.refreshIfChanged()
+    then: "the repository has orm, and lingling: ling has no value"
+      1 * repo.updateFeatures(_, "redis-store") >> { args -> loaded = args[0] }
+      loaded.collectEntries { [(it.key): it.version] } == [lingling: 1L, orm: 2L]
+    when: "Redis is emptied, and orm changes"
+      redis.values.clear()
+      registered.updateFeature(feature(ormId, "orm", 3), "featurehub-edge")
+    then: "lingling is written, not ling"
+      storedVersions() == [lingling: 1L, orm: 3L]
+  }
+
+  def "store-never-filled: a stored [] read by a write that then failed counts as features seen"() {
+    given:
+      captureListener()
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+    when:
+      inRedis([])
+      redis.otherProcess = { throw new RuntimeException("connection refused") }
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+      redis.values.clear()
+      redis.otherProcess = { false }
+      s.refreshIfChanged()
+    then:
+      redis.writes == 0
+      redis.values[dataKey] == null
+  }
+
+  def "store-never-filled: emptied after a failed write saw a newer ling, the next single update writes that ling back, not FeatureHub's older one"() {
+    given: "Redis is empty when the store attaches"
+      captureListener()
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+    when: "another process stores ling at version 3, and FeatureHub's set with ling at 1 reads it and fails"
+      inRedis([feature(lingId, "ling", 3), feature(pastryId, "tofu", 1)])
+      redis.otherProcess = { throw new RuntimeException("connection refused") }
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    and: "the store is emptied, writing works, and FeatureHub sends a newer orm"
+      redis.values.clear()
+      redis.otherProcess = { false }
+      s.refreshIfChanged()
+      registered.updateFeature(feature(ormId, "orm", 2), "featurehub-edge")
+    then: "what was seen is written, with what is newer from FeatureHub"
+      storedVersions() == [ling: 3L, orm: 2L, tofu: 1L]
+  }
+
+  def "store-first-write-keeps-others: a try read another process's features and failed, and the store was emptied: the next refresh still writes the set"() {
+    given: "Redis cannot be read as the store attaches"
+      captureListener()
+      def down = true
+      redis.onGet = { key -> if (down) throw new RuntimeException("connection refused") }
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+    when: "FeatureHub's set is written after reading another process's tofu, and fails"
+      inRedis([feature(pastryId, "tofu", 1)])
+      redis.otherProcess = { throw new RuntimeException("connection refused") }
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    and: "the store is emptied, and Redis works again"
+      redis.values.clear()
+      redis.otherProcess = { false }
+      down = false
+      s.refreshIfChanged()
+    then: "the set is written, with all of FeatureHub's features"
+      storedVersions().subMap(["ling", "orm"]) == [ling: 1L, orm: 1L]
+  }
+
+  def "redis-refresh-keeps-renames: ling renamed to lingling, sent alone while the store first reads Redis, is not undone by the first load"() {
+    given: "Redis has ling at version 1"
+      inRedis([feature(lingId, "ling", 1, "kwong pastry")])
+      captureListener()
+      Thread featureHub = null
+      redis.onGet = { String key ->
+        if (key == shaKey && featureHub == null) {
+          featureHub = fromFeatureHub {
+            registered?.updateFeature(feature(lingId, "lingling", 1, "kwong pastry"), "featurehub-edge")
+          }
+        }
+      }
+      List<FeatureState> loaded = null
+    when:
+      store()
+      featureHub.join(5000)
+    then: "the repository is given lingling, never ling"
+      (0.._) * repo.updateFeatures(_, "redis-store") >> { args -> loaded = args[0] }
+      loaded.collect { it.key } == ["lingling"]
+  }
+
+  def "on_update: ling sent again alone at the same version, now locked, replaces the known copy, which is what fills an empty store"() {
+    given: "Redis is empty, and FeatureHub's set cannot be written"
+      captureListener()
+      def down = true
+      redis.otherProcess = { if (down) throw new RuntimeException("connection refused"); false }
+      def s = store(RedisSessionStoreOptions.builder().backoffTimeoutMs(0).retryUpdateCount(2).build())
+      registered.updateFeatures([feature(lingId, "ling", 1), feature(ormId, "orm", 1)], "featurehub-edge")
+    when: "ling comes again at version 1, locked, and writing then works"
+      registered.updateFeature(feature(lingId, "ling", 1).l(true), "featurehub-edge")
+      down = false
+      s.refreshIfChanged()
+    then: "the locked copy is written"
+      stored().find { it.id == lingId }.l
+  }
+
+  def "on_update: ling sent again alone at the same version does not replace the stored copy"() {
+    given:
+      captureListener()
+      inRedis([feature(lingId, "ling", 1), feature(ormId, "orm", 1)])
+      store()
+    when:
+      registered.updateFeature(feature(lingId, "ling", 1).l(true), "featurehub-edge")
+    then:
+      redis.writes == 0
+      !stored().find { it.id == lingId }.l
   }
 }
